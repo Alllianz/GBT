@@ -9,6 +9,7 @@ pub mod execution_engine;
 pub mod full_backtest_runner;
 pub mod metrics;
 pub mod metrics_calculator;
+pub mod multi_tf_combiner;
 pub mod portfolio;
 pub mod purged_pipeline_runner;
 pub mod report;
@@ -28,11 +29,15 @@ pub use execution::ExecutionEngine;
 pub use full_backtest_runner::{FullBacktestResult, FullBacktestRunner};
 pub use metrics::BacktestMetrics;
 pub use metrics_calculator::MetricsCalculator;
+pub use multi_tf_combiner::MultiTfPortfolioCombiner;
 pub use portfolio::Portfolio;
 pub use purged_pipeline_runner::{PurgedPipelineResult, PurgedPipelineRunner};
 pub use report::BacktestReport;
 pub use robustness::RobustnessCalculator;
 pub use sharpe::SharpeSortinoCalculator;
-pub use stagnation_metric::{compute_stagnation_stats, max_stagnation_ratio, StagnationStats};
+pub use stagnation_metric::{
+    compute_stagnation_stats, compute_stagnation_stats_with_initial_capital, max_stagnation_ratio,
+    max_stagnation_ratio_with_initial_capital, StagnationStats,
+};
 pub use strategy::Strategy;
 pub use walk_forward_result::{WalkForwardMetrics, WalkForwardResult};

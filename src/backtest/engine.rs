@@ -112,6 +112,9 @@ impl BacktestEngine {
                         let _ = sig;
                     }
                 }
+                if i + 1 == warmup_bars {
+                    strategy.on_warmup_end();
+                }
                 continue;
             }
 
@@ -1046,5 +1049,41 @@ mod tests {
         assert!((res.trades[0].net_pnl - 1000.0).abs() < 1e-4);
         assert!((res.trades[1].net_pnl + 500.0).abs() < 1e-4);
         assert!((res.equity_curve.last().unwrap().equity - 10_500.0).abs() < 1e-4);
+    }
+
+    struct WarmupEndHookStrategy {
+        warmup_end_calls: usize,
+        eval_count_at_hook: Option<usize>,
+        evals: usize,
+    }
+
+    impl Strategy for WarmupEndHookStrategy {
+        fn name(&self) -> &str {
+            "WarmupEndHookStrategy"
+        }
+        fn evaluate(&mut self, history: &[Kline], current_idx: usize) -> Signal {
+            self.evals += 1;
+            Signal::flat(history[current_idx].timestamp)
+        }
+        fn on_warmup_end(&mut self) {
+            self.warmup_end_calls += 1;
+            self.eval_count_at_hook = Some(self.evals);
+        }
+    }
+
+    #[test]
+    fn test_on_warmup_end_called_once_after_last_warmup_bar() {
+        let klines: Vec<Kline> = (0..10)
+            .map(|i| dummy_kline(i as i64 * 3600, 100.0 + i as f64))
+            .collect();
+        let engine = BacktestEngine::new(BacktestConfig::default());
+        let mut strat = WarmupEndHookStrategy {
+            warmup_end_calls: 0,
+            eval_count_at_hook: None,
+            evals: 0,
+        };
+        let _ = engine.run_with_warmup(&mut strat, &klines, 4).unwrap();
+        assert_eq!(strat.warmup_end_calls, 1);
+        assert_eq!(strat.eval_count_at_hook, Some(4));
     }
 }

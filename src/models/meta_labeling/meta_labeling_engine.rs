@@ -344,7 +344,8 @@ mod tests {
             .with_confidence_threshold(0.55);
 
         let mut engine = MetaLabelingEngine::new(meta_cfg, primary);
-        let backtest_cfg = BacktestConfig::default();
+        let mut backtest_cfg = BacktestConfig::default();
+        backtest_cfg.timeframe = None;
 
         let train_res = engine.train_2stage(&klines, move || {
             Box::new(DecisionTreeModel::new(model_cfg.clone()))

@@ -207,10 +207,14 @@ impl ExecutionEngine {
             let required_margin = notional_target / leverage;
             let commission = notional_target * entry_commission_rate;
 
-            // Verificación estricta de solvencia: margen + comisión no deben exceder el balance disponible
+            let required_collateral = match config.margin_mode {
+                crate::types::MarginMode::Isolated => required_margin,
+                crate::types::MarginMode::Cross => required_margin + commission,
+            };
+
             if notional_target <= 0.0
-                || (required_margin + commission) > portfolio.cash_balance + 1e-9
-                || (required_margin + commission) > equity + 1e-9
+                || required_collateral > portfolio.cash_balance + 1e-9
+                || required_collateral > equity + 1e-9
                 || portfolio.cash_balance <= commission
             {
                 return completed_trade;
@@ -654,6 +658,31 @@ mod tests {
                 notional
             );
         }
+    }
+
+    #[test]
+    fn test_isolated_solvency_uses_required_margin_without_adding_commission() {
+        let mut portfolio = Portfolio::new(1000.0);
+        let config = BacktestConfig {
+            initial_capital: 1000.0,
+            margin_mode: crate::types::MarginMode::Isolated,
+            leverage: 1.0,
+            commission_rate: 0.0005,
+            microstructure: None,
+            position_sizing: PositionSizing::PercentOfEquity(1.0),
+            ..Default::default()
+        };
+        let candle = Kline {
+            timestamp: 1000,
+            open: 100.0,
+            high: 105.0,
+            low: 95.0,
+            close: 100.0,
+            volume: 1.0,
+        };
+        let signal = Signal::new(SignalDirection::Long, 1.0, 1000);
+        let _ = ExecutionEngine::process_signal_at_open(&mut portfolio, &config, &signal, &candle, 0);
+        assert!(portfolio.has_position());
     }
 }
 

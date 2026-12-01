@@ -7,7 +7,6 @@ use crate::types::{FitnessMetric, Timeframe};
 pub struct BacktestPresenter;
 
 impl BacktestPresenter {
-    /// Exporta curvas (IS/OOS CSV + OOS JSON), genera Dashboard HTML e imprime reportes para Walk-Forward
     pub fn present_walk_forward(
         model_name: &str,
         model_slug: &str,
@@ -18,9 +17,28 @@ impl BacktestPresenter {
         best_fit: f64,
         fitness_metric: FitnessMetric,
     ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-        let tf_str = tf.as_db_str();
+        Self::present_walk_forward_label(
+            model_name,
+            model_slug,
+            tf.as_db_str(),
+            wf,
+            opt_long,
+            opt_short,
+            best_fit,
+            fitness_metric,
+        )
+    }
 
-        // 1. Exportación sin fallos silenciosos
+    pub fn present_walk_forward_label(
+        model_name: &str,
+        model_slug: &str,
+        tf_str: &str,
+        wf: &WalkForwardResult,
+        opt_long: f64,
+        opt_short: f64,
+        best_fit: f64,
+        fitness_metric: FitnessMetric,
+    ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
         let is_csv = EquityCurveExporter::save_csv(&wf.is_result.equity_curve, model_slug, tf_str, "IS")?;
         let oos_csv = EquityCurveExporter::save_csv(&wf.oos_result.equity_curve, model_slug, tf_str, "OOS")?;
         let _oos_json = EquityCurveExporter::save_json(&wf.oos_result.equity_curve, model_slug, tf_str, "OOS")?;

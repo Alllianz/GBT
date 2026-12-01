@@ -3,7 +3,7 @@ use crate::backtest::WalkForwardResult;
 use crate::types::CompletedTrade;
 use super::escape::escape_html;
 
-pub fn render_trade_rows(trades: &[CompletedTrade]) -> String {
+pub fn render_trade_rows(trades: &[CompletedTrade], scope: &str) -> String {
     let mut rows = String::new();
     for (idx, t) in trades.iter().enumerate() {
         let entry_d = Utc
@@ -21,19 +21,21 @@ pub fn render_trade_rows(trades: &[CompletedTrade]) -> String {
         let side_str = format!("{:?}", t.side);
 
         rows.push_str(&format!(
-            "<tr>
+            "<tr data-trade-scope=\"{}\" data-trade-idx=\"{}\">
                 <td>#{}</td>
                 <td><span class='badge {}'>{}</span></td>
                 <td>{}</td>
                 <td>{:.2}</td>
                 <td>{}</td>
                 <td>{:.2}</td>
-                <td class='{}'>${:.2} ({:+.2}%)</td>
-                <td>${:.2}</td>
+                <td class='{}' data-trade-field=\"pnl\">${:.2} ({:+.2}%)</td>
+                <td data-trade-field=\"comm\">${:.2}</td>
                 <td>{:.2}%</td>
                 <td>{} barras</td>
                 <td>{}</td>
             </tr>\n",
+            scope,
+            idx,
             idx + 1,
             side_str.to_lowercase(),
             side_str,
@@ -57,8 +59,8 @@ pub fn render_trades_section(wf: &WalkForwardResult) -> String {
     let is_trades_count = wf.is_result.trades.len();
     let oos_trades_count = wf.oos_result.trades.len();
 
-    let is_rows = render_trade_rows(&wf.is_result.trades);
-    let oos_rows = render_trade_rows(&wf.oos_result.trades);
+    let is_rows = render_trade_rows(&wf.is_result.trades, "is");
+    let oos_rows = render_trade_rows(&wf.oos_result.trades, "oos");
 
     format!(
         r#"

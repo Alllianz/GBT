@@ -119,7 +119,10 @@ impl HedgeExecutionEngine {
             })
             .sum();
 
-        let available_collateral = (portfolio.cash_balance.min(equity) - committed_margin).max(0.0);
+        let available_collateral = match config.margin_mode {
+            MarginMode::Isolated => (portfolio.cash_balance - committed_margin).max(0.0),
+            MarginMode::Cross => (portfolio.cash_balance.min(equity) - committed_margin).max(0.0),
+        };
         if available_collateral <= 0.0 {
             return completed_trades;
         }
@@ -324,10 +327,15 @@ impl HedgeExecutionEngine {
         let required_margin = notional_target / leverage;
         let commission = notional_target * entry_commission_rate;
 
+        let required_collateral = match config.margin_mode {
+            MarginMode::Isolated => required_margin,
+            MarginMode::Cross => required_margin + commission,
+        };
+
         if !notional_target.is_finite()
             || notional_target <= 0.0
-            || (required_margin + commission) > portfolio.cash_balance + 1e-9
-            || (required_margin + commission) > equity + 1e-9
+            || required_collateral > portfolio.cash_balance + 1e-9
+            || required_collateral > equity + 1e-9
             || portfolio.cash_balance <= commission
         {
             return None;
@@ -384,7 +392,7 @@ impl HedgeExecutionEngine {
         let post_entry_equity = portfolio.current_equity(exec_price);
         let margin_equity = match config.margin_mode {
             MarginMode::Cross => post_entry_equity,
-            MarginMode::Isolated => (post_entry_equity - portfolio.total_isolated_margin()).max(0.0),
+            MarginMode::Isolated => (portfolio.cash_balance - portfolio.total_isolated_margin()).max(0.0),
         };
         let (isolated_margin, liq_price) = MarginCalculator::calculate_margin_and_liquidation(
             config.margin_mode,
@@ -670,5 +678,48 @@ mod tests {
         let expected_joint_collat = 200.0 + (-150.0) - (0.005 * 10.0 * 115.0);
         let expected_liq = (100.0 - (expected_joint_collat / 5.0)) / 0.995;
         assert!((exits[0].exit_price - expected_liq).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_isolated_hedge_does_not_double_count_negative_unrealized_pnl() {
+        let mut portfolio = Portfolio::new(1000.0);
+        portfolio.long_position = Some(Position::new(
+            PositionSide::Long,
+            100.0,
+            10.0,
+            1000,
+            0,
+            None,
+            None,
+            Some(200.0),
+            80.5,
+            0.0,
+        ));
+        let config = BacktestConfig {
+            initial_capital: 1000.0,
+            margin_mode: MarginMode::Isolated,
+            leverage: 5.0,
+            commission_rate: 0.0,
+            position_sizing: PositionSizing::PercentOfInitialCapital(4.0),
+            hedge_mode: true,
+            ..Default::default()
+        };
+        let sig = HedgeSignal {
+            timestamp: 2000,
+            long: HedgeLegAction::Hold,
+            short: HedgeLegAction::open_or_keep(1.0, None, None, 1.0),
+        };
+        let c = candle(2000, 82.0, 83.0, 81.0, 82.0);
+        let closed = HedgeExecutionEngine::process_hedge_signal_at_open(
+            &mut portfolio,
+            &config,
+            &sig,
+            &c,
+            1,
+            None,
+        );
+        assert!(closed.is_empty());
+        let short_pos = portfolio.short_position.as_ref().unwrap();
+        assert!((short_pos.isolated_margin.unwrap() - 800.0).abs() < 1e-6);
     }
 }

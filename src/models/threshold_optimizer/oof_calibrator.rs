@@ -1,7 +1,9 @@
 use rayon::prelude::*;
-use crate::backtest::{compute_stagnation_stats, BacktestConfig, BacktestEngine, BacktestResult};
-use crate::features::H4FeatureMatrix;
-use crate::models::{TreeBoostHedgeConfig, TreeBoostSignalDecision};
+use crate::backtest::{
+    compute_stagnation_stats_with_initial_capital, BacktestConfig, BacktestEngine, BacktestResult,
+};
+use crate::features::{D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix};
+use crate::models::TreeBoostHedgeConfig;
 use crate::types::{FitnessMetric, Kline, Timeframe};
 use super::adaptive_threshold_grid::AdaptiveThresholdGrid;
 use super::oof_test_strategy::OofTestStrategy;
@@ -105,7 +107,10 @@ impl OofCalibrator {
     fn score_backtest_result(res: &BacktestResult, fitness_metric: FitnessMetric) -> f64 {
         let base_fit = fitness_metric.evaluate(&res.metrics);
         if fitness_metric == FitnessMetric::CompositeAllianz && res.metrics.net_profit > 0.0 {
-            let stag = compute_stagnation_stats(&res.equity_curve);
+            let stag = compute_stagnation_stats_with_initial_capital(
+                &res.equity_curve,
+                Some(res.metrics.initial_capital),
+            );
             base_fit
                 - 0.35 * stag.max_stagnation_ratio
                 - 0.25 * stag.total_underwater_ratio
@@ -122,7 +127,10 @@ impl OofCalibrator {
         base_config: &BacktestConfig,
     ) -> (f64, f64, f64) {
         let warmup_bars = match base_config.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
             Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
             _ => 60,
         };
         if oof_predictions.is_empty() || klines.len() < 50.max(warmup_bars.saturating_add(2)) {
@@ -135,22 +143,20 @@ impl OofCalibrator {
             oof_predictions
         };
         let grid = AdaptiveThresholdGrid::compute_symmetric_grid(active_oof);
-        let hedge_cfg =
-            TreeBoostHedgeConfig::for_timeframe(base_config.timeframe, base_config.hedge_mode);
+        let hedge_cfg = TreeBoostHedgeConfig::for_timeframe(base_config.timeframe, false);
         let mut eval_cfg = base_config.clone();
         eval_cfg.hedge_mode = base_config.hedge_mode || hedge_cfg.vol_target_pct.is_some();
 
         let candidates: Vec<(f64, f64, usize)> = grid
             .into_par_iter()
             .map(|th| {
-                let mut strat = OofTestStrategy {
-                    predictions: oof_predictions,
-                    long_th: th,
-                    short_th: -th,
+                let mut strat = OofTestStrategy::new(
+                    oof_predictions,
+                    th,
+                    -th,
                     warmup_bars,
-                    hedge_config: hedge_cfg,
-                    decision: TreeBoostSignalDecision::new(),
-                };
+                    hedge_cfg,
+                );
                 let engine = BacktestEngine::new(eval_cfg.clone());
                 match engine.run_with_warmup(&mut strat, klines, warmup_bars) {
                     Ok(res) => {
@@ -180,7 +186,10 @@ impl OofCalibrator {
         base_config: &BacktestConfig,
     ) -> (f64, f64, f64) {
         let warmup_bars = match base_config.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
             Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
             _ => 60,
         };
         Self::calibrate_asymmetric_with_warmup(
@@ -210,8 +219,7 @@ impl OofCalibrator {
         };
         let (long_grid, short_grid) =
             AdaptiveThresholdGrid::compute_asymmetric_grids(active_oof);
-        let hedge_cfg =
-            TreeBoostHedgeConfig::for_timeframe(base_config.timeframe, base_config.hedge_mode);
+        let hedge_cfg = TreeBoostHedgeConfig::for_timeframe(base_config.timeframe, false);
         let mut eval_cfg = base_config.clone();
         eval_cfg.hedge_mode = base_config.hedge_mode || hedge_cfg.vol_target_pct.is_some();
 
@@ -231,14 +239,13 @@ impl OofCalibrator {
         let candidates: Vec<((f64, f64), f64, usize)> = pairs
             .into_par_iter()
             .map(|(l_th, s_th)| {
-                let mut strat = OofTestStrategy {
-                    predictions: oof_predictions,
-                    long_th: l_th,
-                    short_th: s_th,
+                let mut strat = OofTestStrategy::new(
+                    oof_predictions,
+                    l_th,
+                    s_th,
                     warmup_bars,
-                    hedge_config: hedge_cfg,
-                    decision: TreeBoostSignalDecision::new(),
-                };
+                    hedge_cfg,
+                );
                 let engine = BacktestEngine::new(eval_cfg.clone());
                 match engine.run_with_warmup(&mut strat, klines, warmup_bars) {
                     Ok(res) => {
@@ -389,11 +396,13 @@ mod tests {
             })
             .collect();
 
+        let mut cfg = BacktestConfig::default();
+        cfg.timeframe = Some(Timeframe::M5);
         let (long_th, short_th, _score) = OofCalibrator::calibrate_symmetric(
             &preds,
             &klines,
             FitnessMetric::SharpeRatio,
-            &BacktestConfig::default(),
+            &cfg,
         );
 
         assert!(long_th > 0.0 && long_th < 0.0005);
@@ -429,14 +438,13 @@ mod tests {
         preds_h4[112] = -0.0008;
         preds_h4[113] = -0.0008;
 
-        let mut strat_h4 = OofTestStrategy {
-            predictions: &preds_h4,
-            long_th: 0.004,
-            short_th: -0.004,
-            warmup_bars: 100,
-            hedge_config: TreeBoostHedgeConfig::for_timeframe(Some(Timeframe::H4), false),
-            decision: TreeBoostSignalDecision::new(),
-        };
+        let mut strat_h4 = OofTestStrategy::new(
+            &preds_h4,
+            0.004,
+            -0.004,
+            100,
+            TreeBoostHedgeConfig::for_timeframe(Some(Timeframe::H4), false),
+        );
         let s100 = strat_h4.evaluate(&klines, 100);
         assert_eq!(s100.direction, SignalDirection::Long);
         assert!(s100.stop_loss_price.is_some());
@@ -462,14 +470,13 @@ mod tests {
         preds_d1[41] = -0.0008;
         preds_d1[42] = -0.0008;
 
-        let mut strat_d1 = OofTestStrategy {
-            predictions: &preds_d1,
-            long_th: 0.004,
-            short_th: -0.004,
-            warmup_bars: 35,
-            hedge_config: TreeBoostHedgeConfig::for_timeframe(Some(Timeframe::D1), false),
-            decision: TreeBoostSignalDecision::new(),
-        };
+        let mut strat_d1 = OofTestStrategy::new(
+            &preds_d1,
+            0.004,
+            -0.004,
+            35,
+            TreeBoostHedgeConfig::for_timeframe(None, false),
+        );
         assert_eq!(strat_d1.evaluate(&klines, 35).direction, SignalDirection::Long);
         assert_eq!(strat_d1.evaluate(&klines, 36).direction, SignalDirection::Long);
         assert_eq!(strat_d1.evaluate(&klines, 37).direction, SignalDirection::Long);
@@ -592,14 +599,13 @@ mod tests {
         cfg.max_sl_pct = Some(0.028);
         cfg.vol_target_pct = Some(0.015);
 
-        let mut strat = OofTestStrategy {
-            predictions: &preds,
-            long_th: 0.004,
-            short_th: -0.004,
-            warmup_bars: 100,
-            hedge_config: cfg,
-            decision: TreeBoostSignalDecision::new(),
-        };
+        let mut strat = OofTestStrategy::new(
+            &preds,
+            0.004,
+            -0.004,
+            100,
+            cfg,
+        );
 
         let h100 = strat.evaluate_hedge(&klines, 100);
         match h100.long {
@@ -656,5 +662,87 @@ mod tests {
         let loss_adj =
             OofCalibrator::score_backtest_result(&loss_res, FitnessMetric::CompositeAllianz);
         assert!((loss_adj - (-0.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_oof_test_strategy_applies_atr_macro_ker_and_cooldown() {
+        let n = 60;
+        let klines: Vec<Kline> = (0..n)
+            .map(|i| {
+                let c = if i < 30 {
+                    100.0 + (i as f64) * 1.0
+                } else {
+                    130.0 - ((i - 30) as f64) * 1.5
+                };
+                Kline {
+                    timestamp: (i as i64 + 1) * 3600,
+                    open: c,
+                    high: c + 2.0,
+                    low: c - 2.0,
+                    close: c,
+                    volume: 500.0,
+                }
+            })
+            .collect();
+
+        let mut cfg = TreeBoostHedgeConfig::for_timeframe(None, false);
+        cfg.atr_window = Some(20);
+        cfg.ker_window = Some(10);
+        cfg.primary_min_ker = Some(0.5);
+        cfg.primary_cooldown_bars = 2;
+        cfg.macro_ema_window = Some(10);
+        cfg.bull_long_th_scale = Some(0.5);
+        cfg.bear_short_th_scale = Some(0.5);
+        cfg.counter_macro_size_mult = Some(0.25);
+        cfg.bear_short_size_mult = Some(2.0);
+        cfg.vol_target_pct = Some(0.02);
+        cfg.vol_min_mult = 0.2;
+        cfg.vol_max_mult = 3.0;
+
+        let mut preds = vec![0.0; n];
+        preds[25] = 0.003;
+        preds[45] = -0.003;
+        preds[48] = 0.006;
+
+        let mut strat = OofTestStrategy::new(&preds, 0.004, -0.004, 20, cfg);
+
+        let bull_long = strat.evaluate_hedge(&klines, 25);
+        match bull_long.long {
+            crate::types::HedgeLegAction::OpenOrKeep { .. } => {}
+            other => panic!("expected bull long open, got {:?}", other),
+        }
+
+        strat.sync_open_legs(false, false);
+        assert_eq!(strat.evaluate(&klines, 26).direction, SignalDirection::Flat);
+        assert_eq!(strat.evaluate(&klines, 27).direction, SignalDirection::Flat);
+
+        let bear_short = strat.evaluate_hedge(&klines, 45);
+        match bear_short.short {
+            crate::types::HedgeLegAction::OpenOrKeep { size_multiplier, .. } => {
+                assert!(size_multiplier > 1.0);
+            }
+            other => panic!("expected short open, got {:?}", other),
+        }
+
+        strat.sync_open_legs(false, false);
+        let _ = strat.evaluate(&klines, 46);
+        let _ = strat.evaluate(&klines, 47);
+        let counter_long = strat.evaluate_hedge(&klines, 48);
+        match counter_long.long {
+            crate::types::HedgeLegAction::OpenOrKeep { size_multiplier, .. } => {
+                assert!(size_multiplier < 0.6);
+            }
+            other => panic!("expected counter long open, got {:?}", other),
+        }
+
+        let mut low_ker_klines = klines.clone();
+        for i in 30..40 {
+            let p = if i % 2 == 0 { 105.0 } else { 100.0 };
+            low_ker_klines[i].close = p;
+        }
+        let mut low_ker_preds = vec![0.0; n];
+        low_ker_preds[39] = 0.01;
+        let mut ker_strat = OofTestStrategy::new(&low_ker_preds, 0.004, -0.004, 20, cfg);
+        assert_eq!(ker_strat.evaluate(&low_ker_klines, 39).direction, SignalDirection::Flat);
     }
 }

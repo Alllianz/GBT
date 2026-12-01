@@ -47,13 +47,14 @@ impl TreeBoostSignalDecision {
         self.bars_held
     }
 
-    pub fn causal_atr_14(history: &[Kline], current_idx: usize) -> Option<f64> {
-        if current_idx >= history.len() {
+    pub fn causal_atr(history: &[Kline], current_idx: usize, window: usize) -> Option<f64> {
+        if window == 0 || current_idx >= history.len() {
             return None;
         }
-        let start = current_idx.saturating_sub(84);
+        let lookback = window.saturating_mul(6);
+        let start = current_idx.saturating_sub(lookback);
         let slice = &history[start..=current_idx];
-        let period = 14usize.min(slice.len());
+        let period = window.min(slice.len());
         if period >= 2 {
             TechnicalIndicators::atr(slice, period)
                 .last()
@@ -67,8 +68,15 @@ impl TreeBoostSignalDecision {
                 None
             }
         } else {
-            None
+            TechnicalIndicators::atr(slice, period)
+                .last()
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
         }
+    }
+
+    pub fn causal_atr_14(history: &[Kline], current_idx: usize) -> Option<f64> {
+        Self::causal_atr(history, current_idx, 14)
     }
 
     pub fn causal_return_zscore(history: &[Kline], current_idx: usize, window: usize) -> Option<f64> {
@@ -177,6 +185,38 @@ impl TreeBoostSignalDecision {
         hysteresis_frac: f64,
         trail_activate_atr_mult: Option<f64>,
     ) -> Signal {
+        self.step_with_profit_lock_with_atr(
+            history,
+            current_idx,
+            predicted_return,
+            long_th,
+            short_th,
+            primary_sl_atr_mult,
+            primary_tp_atr_mult,
+            trailing_atr_mult,
+            min_hold_bars,
+            hysteresis_frac,
+            trail_activate_atr_mult,
+            14,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_profit_lock_with_atr(
+        &mut self,
+        history: &[Kline],
+        current_idx: usize,
+        predicted_return: f64,
+        long_th: f64,
+        short_th: f64,
+        primary_sl_atr_mult: f64,
+        primary_tp_atr_mult: Option<f64>,
+        trailing_atr_mult: Option<f64>,
+        min_hold_bars: usize,
+        hysteresis_frac: f64,
+        trail_activate_atr_mult: Option<f64>,
+        atr_window: usize,
+    ) -> Signal {
         if current_idx >= history.len() {
             self.reset();
             return Signal::flat(0);
@@ -184,7 +224,7 @@ impl TreeBoostSignalDecision {
 
         let ts = history[current_idx].timestamp;
         let close = history[current_idx].close;
-        let atr = Self::causal_atr_14(history, current_idx);
+        let atr = Self::causal_atr(history, current_idx, atr_window);
 
         if let (Some(t_mult), Some(a)) = (
             trailing_atr_mult.filter(|&m| m.is_finite() && m > 0.0),
@@ -481,10 +521,30 @@ pub(crate) fn build_vol_scaled_primary_hedge_signal(
     vol_min_mult: f64,
     vol_max_mult: f64,
 ) -> HedgeSignal {
+    build_vol_scaled_primary_hedge_signal_with_atr(
+        primary,
+        history,
+        current_idx,
+        vol_target_pct,
+        vol_min_mult,
+        vol_max_mult,
+        14,
+    )
+}
+
+pub(crate) fn build_vol_scaled_primary_hedge_signal_with_atr(
+    primary: Signal,
+    history: &[Kline],
+    current_idx: usize,
+    vol_target_pct: Option<f64>,
+    vol_min_mult: f64,
+    vol_max_mult: f64,
+    atr_window: usize,
+) -> HedgeSignal {
     let mut hedge_sig = HedgeSignal::from_net_signal(primary.clone());
     if vol_target_pct.is_some() && current_idx < history.len() {
         let close = history[current_idx].close;
-        let atr = TreeBoostSignalDecision::causal_atr_14(history, current_idx);
+        let atr = TreeBoostSignalDecision::causal_atr(history, current_idx, atr_window);
         let mult = compute_vol_target_multiplier_bounded(
             close,
             atr,
@@ -542,12 +602,12 @@ mod tests {
         klines[22].high = 102.0;
         klines[22].low = 99.0;
         klines[22].close = 99.0;
-        klines[23].high = 112.0;
+        klines[23].high = 116.0;
         klines[23].low = 99.0;
-        klines[23].close = 111.0;
-        klines[24].high = 111.0;
+        klines[23].close = 115.0;
+        klines[24].high = 115.0;
         klines[24].low = 100.0;
-        klines[24].close = 100.5;
+        klines[24].close = 100.0;
 
         let mut dec_lock = TreeBoostSignalDecision::new();
         let s20 = dec_lock.step_with_profit_lock(
@@ -663,12 +723,12 @@ mod tests {
         short_klines[22].low = 98.0;
         short_klines[22].high = 101.0;
         short_klines[22].close = 101.0;
-        short_klines[23].low = 91.0;
+        short_klines[23].low = 84.0;
         short_klines[23].high = 101.0;
-        short_klines[23].close = 92.0;
-        short_klines[24].low = 92.0;
+        short_klines[23].close = 85.0;
+        short_klines[24].low = 85.0;
         short_klines[24].high = 100.0;
-        short_klines[24].close = 99.5;
+        short_klines[24].close = 100.0;
 
         let mut dec_short = TreeBoostSignalDecision::new();
         assert_eq!(
@@ -764,5 +824,51 @@ mod tests {
                 .direction,
             SignalDirection::Flat
         );
+    }
+
+    #[test]
+    fn test_causal_atr_custom_window_and_profit_lock_with_atr() {
+        let mut klines = flat_atr_klines(120, 100.0, 0.5);
+        for i in 90..120 {
+            klines[i].high = 104.0;
+            klines[i].low = 96.0;
+        }
+        let mut future_klines = klines.clone();
+        future_klines.extend(flat_atr_klines(10, 500.0, 50.0));
+
+        assert_eq!(
+            TreeBoostSignalDecision::causal_atr(&klines, 119, 14),
+            TreeBoostSignalDecision::causal_atr_14(&klines, 119)
+        );
+        let atr56_a = TreeBoostSignalDecision::causal_atr(&klines, 119, 56).unwrap();
+        let atr56_b = TreeBoostSignalDecision::causal_atr(&future_klines, 119, 56).unwrap();
+        assert!((atr56_a - atr56_b).abs() < 1e-12);
+        let atr14 = TreeBoostSignalDecision::causal_atr(&klines, 119, 14).unwrap();
+        assert!(atr14 > atr56_a);
+        assert_eq!(TreeBoostSignalDecision::causal_atr(&klines, 119, 0), None);
+
+        let mut dec14 = TreeBoostSignalDecision::new();
+        let sig14 = dec14.step_with_profit_lock_with_atr(
+            &klines, 119, 0.005, 0.002, -0.002, 2.0, None, None, 2, 0.25, None, 14,
+        );
+        let mut dec56 = TreeBoostSignalDecision::new();
+        let sig56 = dec56.step_with_profit_lock_with_atr(
+            &klines, 119, 0.005, 0.002, -0.002, 2.0, None, None, 2, 0.25, None, 56,
+        );
+        assert!(sig56.stop_loss_price.unwrap() > sig14.stop_loss_price.unwrap());
+
+        let h14 = build_vol_scaled_primary_hedge_signal_with_atr(
+            sig14.clone(), &klines, 119, Some(0.015), 0.25, 1.50, 14,
+        );
+        let h56 = build_vol_scaled_primary_hedge_signal_with_atr(
+            sig56.clone(), &klines, 119, Some(0.015), 0.25, 1.50, 56,
+        );
+        match (h14.long, h56.long) {
+            (
+                HedgeLegAction::OpenOrKeep { size_multiplier: m14, .. },
+                HedgeLegAction::OpenOrKeep { size_multiplier: m56, .. },
+            ) => assert!(m56 > m14),
+            _ => panic!("expected long open_or_keep"),
+        }
     }
 }

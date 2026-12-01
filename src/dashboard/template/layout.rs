@@ -1,6 +1,7 @@
 use chrono::Utc;
 use crate::backtest::{FullBacktestResult, WalkForwardResult};
 use crate::types::FitnessMetric;
+use super::capital_mode_stats::CapitalModeStatsSerializer;
 use super::charts::{render_charts_containers, render_charts_script, TimelineSeries};
 use super::comparison_table::render_comparison_table;
 use super::escape::escape_html;
@@ -22,7 +23,8 @@ pub fn render_full_dashboard(wf: &WalkForwardResult) -> String {
     let trades_section_html = render_trades_section(wf);
 
     let timeline = TimelineSeries::build(wf);
-    let charts_script = render_charts_script(&timeline);
+    let stats_json = CapitalModeStatsSerializer::build_stats_json(wf);
+    let charts_script = render_charts_script(&timeline, &stats_json);
 
     format!(
         r#"<!DOCTYPE html>
@@ -76,7 +78,8 @@ pub fn render_purged_full_dashboard(
     let trades_section_html = render_trades_section(&wf);
 
     let timeline = TimelineSeries::build_full(full);
-    let charts_script = render_charts_script(&timeline);
+    let stats_json = CapitalModeStatsSerializer::build_stats_json(&wf);
+    let charts_script = render_charts_script(&timeline, &stats_json);
 
     format!(
         r#"<!DOCTYPE html>

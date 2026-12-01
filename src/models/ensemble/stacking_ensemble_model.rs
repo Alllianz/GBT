@@ -416,7 +416,8 @@ mod tests {
 
         let ens_cfg = EnsembleConfig::default().with_cv_params(3, 5, 2);
         let mut ensemble = StackingEnsembleModel::new(ens_cfg);
-        let backtest_cfg = BacktestConfig::default();
+        let mut backtest_cfg = BacktestConfig::default();
+        backtest_cfg.timeframe = None;
 
         let factories: Vec<Box<dyn Fn() -> Box<dyn TrainableModel> + Send + Sync>> = vec![
             Box::new(move || Box::new(DecisionTreeModel::new(cfg1.clone()))),
@@ -477,7 +478,8 @@ mod tests {
 
         let ens_cfg = EnsembleConfig::default().with_cv_params(3, 5, 2);
         let mut ensemble = StackingEnsembleModel::new(ens_cfg);
-        let backtest_cfg = BacktestConfig::default();
+        let mut backtest_cfg = BacktestConfig::default();
+        backtest_cfg.timeframe = None;
 
         let factories: Vec<Box<dyn Fn() -> Box<dyn TrainableModel> + Send + Sync>> = vec![
             Box::new(move || Box::new(DecisionTreeModel::new(cfg1.clone()))),

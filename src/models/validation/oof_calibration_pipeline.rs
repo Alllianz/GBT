@@ -1,5 +1,5 @@
 use crate::backtest::BacktestConfig;
-use crate::features::H4FeatureMatrix;
+use crate::features::{D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix};
 use crate::models::OofCalibrator;
 use crate::types::{FitnessMetric, Kline, Timeframe};
 use super::purged_cv_config::PurgedCvConfig;
@@ -48,7 +48,10 @@ impl OofCalibrationPipeline {
         F: Fn() -> M,
     {
         let min_klines = match cv_config.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
             Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
             _ => 50,
         };
         if train_klines.len() < min_klines {

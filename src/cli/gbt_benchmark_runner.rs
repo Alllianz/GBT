@@ -1,11 +1,24 @@
 use rusqlite::Connection;
-use crate::backtest::{max_stagnation_ratio, BacktestConfig, BacktestEngine, WalkForwardResult};
-use crate::features::TrainTestSplit;
-use crate::models::{ModelConfig, TreeBoostModel, TreeBoostStrategy};
+use crate::backtest::{
+    max_stagnation_ratio_with_initial_capital, BacktestConfig, BacktestEngine, WalkForwardResult,
+};
+use crate::features::{
+    D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix, TrainTestSplit,
+};
+use crate::models::{ModelConfig, TreeBoostModel, TreeBoostPersistence, TreeBoostStrategy};
 use crate::storage::KlineRepository;
 use crate::types::{CompletedTrade, FitnessMetric, PositionSide, PositionSizing, Timeframe};
 use super::backtest_presenter::BacktestPresenter;
 use super::threshold_calibration_helper::ThresholdCalibrationHelper;
+
+pub struct GbtBenchmarkOutcome {
+    pub tf: Timeframe,
+    pub wf: WalkForwardResult,
+    pub opt_long: f64,
+    pub opt_short: f64,
+    pub best_fit: f64,
+    pub fitness_metric: FitnessMetric,
+}
 
 pub struct GbtBenchmarkRunner;
 
@@ -17,6 +30,15 @@ impl GbtBenchmarkRunner {
         save_dashboard: bool,
     ) -> Result<(), String> {
         let tf = Self::parse_benchmark_timeframe(tf_str)?;
+        Self::run_tf(conn, tf, hedge, save_dashboard).map(|_| ())
+    }
+
+    pub fn run_tf(
+        conn: &Connection,
+        tf: Timeframe,
+        hedge: bool,
+        save_dashboard: bool,
+    ) -> Result<GbtBenchmarkOutcome, String> {
         let klines = KlineRepository::load_all(conn, "BTCUSDT", tf)
             .map_err(|e| format!("DB error loading BTCUSDT [{}]: {}", tf, e))?;
         if klines.len() < 100 {
@@ -29,7 +51,21 @@ impl GbtBenchmarkRunner {
 
         let active_m_cfg = ModelConfig::for_timeframe(tf);
         let purge_bars = active_m_cfg.horizon + 2;
-        let split = TrainTestSplit::split_chronological(&klines, 0.70, purge_bars)?;
+        let split = match tf {
+            Timeframe::H1 => TrainTestSplit::split_chronological_with_warmup(
+                &klines,
+                0.70,
+                purge_bars,
+                H1FeatureMatrix::WARMUP_BARS + 20,
+            )?,
+            Timeframe::M15 => TrainTestSplit::split_chronological_with_warmup(
+                &klines,
+                0.70,
+                purge_bars,
+                M15FeatureMatrix::WARMUP_BARS + 80,
+            )?,
+            _ => TrainTestSplit::split_chronological(&klines, 0.70, purge_bars)?,
+        };
 
         let mut bt_cfg = BacktestConfig::default();
         bt_cfg.timeframe = Some(tf);
@@ -47,11 +83,25 @@ impl GbtBenchmarkRunner {
         )?;
 
         let mut strategy = TreeBoostStrategy::new(model).with_hedge_enabled(hedge);
+        strategy.precompute_predictions(&split.train_klines)?;
+        let tf_warmup = match tf {
+            Timeframe::D1 => D1FeatureMatrix::WARMUP_BARS,
+            Timeframe::H4 => H4FeatureMatrix::WARMUP_BARS,
+            Timeframe::H1 => H1FeatureMatrix::WARMUP_BARS,
+            Timeframe::M15 => M15FeatureMatrix::WARMUP_BARS,
+            _ => 60,
+        };
+        let is_warmup_bars = if split.train_klines.len() >= tf_warmup + 2 {
+            tf_warmup
+        } else {
+            0
+        };
         let engine_is = BacktestEngine::new(bt_cfg.clone());
-        let is_result = engine_is.run(&mut strategy, &split.train_klines)?;
+        let is_result = engine_is.run_with_warmup(&mut strategy, &split.train_klines, is_warmup_bars)?;
 
         let oos_result = if is_result.metrics.final_capital > 0.0 {
             strategy.clear_cache();
+            strategy.precompute_predictions(&split.test_warmup_klines)?;
             let mut oos_bt_cfg = bt_cfg.clone();
             oos_bt_cfg.initial_capital = is_result.metrics.final_capital;
             oos_bt_cfg.leverage = 20.0;
@@ -86,6 +136,17 @@ impl GbtBenchmarkRunner {
         Self::print_metrics_line("OOS", tf, hedge, &wf.oos_result);
         Self::print_gap_line(tf, hedge, &wf, opt_long, opt_short, best_fit);
 
+        if hedge {
+            let hedge_cfg = strategy.hedge_config();
+            TreeBoostPersistence::save(
+                tf,
+                strategy.model(),
+                &hedge_cfg,
+                best_fit,
+                &split.train_klines,
+            )?;
+        }
+
         if save_dashboard {
             let model_slug = if hedge { "treeboost_hedge" } else { "treeboost" };
             BacktestPresenter::present_walk_forward(
@@ -101,15 +162,22 @@ impl GbtBenchmarkRunner {
             .map_err(|e| format!("Error presenting walk-forward dashboard: {}", e))?;
         }
 
-        Ok(())
+        Ok(GbtBenchmarkOutcome {
+            tf,
+            wf,
+            opt_long,
+            opt_short,
+            best_fit,
+            fitness_metric: bt_cfg.fitness_metric,
+        })
     }
 
     fn parse_benchmark_timeframe(tf_str: &str) -> Result<Timeframe, String> {
         let tf: Timeframe = tf_str.parse()?;
         match tf {
-            Timeframe::D1 | Timeframe::H4 | Timeframe::H1 => Ok(tf),
+            Timeframe::D1 | Timeframe::H4 | Timeframe::H1 | Timeframe::M15 | Timeframe::M5 => Ok(tf),
             _ => Err(format!(
-                "Unsupported timeframe '{}' for bench-gbt (expected 1D, 4H, or 1H)",
+                "Unsupported timeframe '{}' for bench-gbt (expected 1D, 4H, 1H, 15M, or 5M)",
                 tf_str
             )),
         }
@@ -152,11 +220,16 @@ impl GbtBenchmarkRunner {
     ) {
         let m = &res.metrics;
         let overlaps = Self::count_hedge_overlaps(&res.trades);
-        let (_, stag_ratio) = max_stagnation_ratio(&res.equity_curve);
+        let (_, stag_ratio) = max_stagnation_ratio_with_initial_capital(
+            &res.equity_curve,
+            Some(res.metrics.initial_capital),
+        );
         let liq_count = res
             .trades
             .iter()
-            .filter(|t| t.exit_reason.contains("Liquidated"))
+            .filter(|t| {
+                t.exit_reason.contains("Liquidated") || t.exit_reason.contains("Bankruptcy")
+            })
             .count();
         println!(
             "{} [{}|hedge={}] | PnL%: {:+.2}% | PF: {:.3} | Composite: {:.4} | R2: {:.4} | Sharpe: {:.3} | MaxDD%: {:.2}% | CapDD: {:.2} | Stag: {:.1}% | Trades: {} | WR%: {:.2}% | Comm: {:.2} | Funding: {:.2} | Liq: {} | HedgeOverlaps: {}",

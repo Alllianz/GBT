@@ -54,22 +54,32 @@ impl ModelConfig {
 
     pub fn for_timeframe(tf: crate::types::Timeframe) -> Self {
         let l2_regularization = match tf {
-            crate::types::Timeframe::D1 => 0.18,
+            crate::types::Timeframe::D1 => 1.35,
             crate::types::Timeframe::H4 => 0.16,
             crate::types::Timeframe::H1 => 0.16,
+            crate::types::Timeframe::M15 => 0.25,
             _ => 0.10,
         };
         let num_trees = match tf {
-            crate::types::Timeframe::D1 => 30,
+            crate::types::Timeframe::D1 => 65,
             crate::types::Timeframe::H4 => 35,
             crate::types::Timeframe::H1 => 35,
+            crate::types::Timeframe::M15 => 40,
             _ => 40,
         };
-        let (max_depth, learning_rate) = (2, 0.02);
+        let max_depth = match tf {
+            crate::types::Timeframe::D1 => 4,
+            _ => 2,
+        };
+        let learning_rate = match tf {
+            crate::types::Timeframe::D1 => 0.021,
+            _ => 0.02,
+        };
         let horizon = match tf {
-            crate::types::Timeframe::D1 => 5,
+            crate::types::Timeframe::D1 => 4,
             crate::types::Timeframe::H4 => 12,
-            crate::types::Timeframe::H1 => 12,
+            crate::types::Timeframe::H1 => 20,
+            crate::types::Timeframe::M15 => 32,
             _ => 16,
         };
         Self {
@@ -99,12 +109,13 @@ mod tests {
         let base = ModelConfig::institutional();
 
         let d1 = ModelConfig::for_timeframe(Timeframe::D1);
-        assert_eq!(d1.max_depth, 2);
-        assert_eq!(d1.num_trees, 30);
-        assert!((d1.learning_rate - 0.02).abs() < 1e-6);
+        assert_eq!(d1.max_depth, 4);
+        assert_eq!(d1.num_trees, 65);
+        assert!((d1.learning_rate - 0.021).abs() < 1e-6);
         assert!((d1.l1_regularization - 0.01).abs() < 1e-6);
-        assert!((d1.l2_regularization - 0.18).abs() < 1e-6);
-        assert_eq!(d1.horizon, 5);
+        assert!((d1.l2_regularization - 1.35).abs() < 1e-6);
+        assert_eq!(d1.horizon, 4);
+        assert!((d1.commission_rate - 0.0005).abs() < 1e-12);
         assert!((d1.commission_rate - base.commission_rate).abs() < 1e-12);
         assert!((d1.long_threshold - base.long_threshold).abs() < 1e-12);
         assert!((d1.short_threshold - base.short_threshold).abs() < 1e-12);
@@ -121,13 +132,18 @@ mod tests {
         assert_eq!(h1.max_depth, 2);
         assert_eq!(h1.num_trees, 35);
         assert!((h1.learning_rate - 0.02).abs() < 1e-6);
+        assert!((h1.l1_regularization - 0.01).abs() < 1e-6);
         assert!((h1.l2_regularization - 0.16).abs() < 1e-6);
-        assert_eq!(h1.horizon, 12);
+        assert_eq!(h1.horizon, 20);
+        assert!((h1.commission_rate - 0.0005).abs() < 1e-12);
 
         let m15 = ModelConfig::for_timeframe(Timeframe::M15);
-        assert!((m15.l2_regularization - 0.10).abs() < 1e-6);
-        assert_eq!(m15.horizon, 16);
         assert_eq!(m15.max_depth, 2);
         assert_eq!(m15.num_trees, 40);
+        assert!((m15.learning_rate - 0.02).abs() < 1e-6);
+        assert!((m15.l1_regularization - 0.01).abs() < 1e-6);
+        assert!((m15.l2_regularization - 0.25).abs() < 1e-6);
+        assert_eq!(m15.horizon, 32);
+        assert!((m15.commission_rate - 0.0005).abs() < 1e-12);
     }
 }

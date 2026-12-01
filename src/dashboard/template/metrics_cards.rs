@@ -38,8 +38,8 @@ pub fn render_fitness_banner(wf: &WalkForwardResult) -> String {
             <div class="fitness-formula">Fórmula: {fitness_formula}</div>
         </div>
         <div class="fitness-scores">
-            <div class="fitness-pill is">Puntaje IS: {is_fitness_score:.4}</div>
-            <div class="fitness-pill oos">Puntaje OOS: {oos_fitness_score:.4}</div>
+            <div class="fitness-pill is">Puntaje IS: <span class="value" data-stat="fitness_is">{is_fitness_score:.4}</span></div>
+            <div class="fitness-pill oos">Puntaje OOS: <span class="value" data-stat="fitness_oos">{oos_fitness_score:.4}</span></div>
         </div>
     </div>
         "#
@@ -60,36 +60,36 @@ pub fn render_comparison_cards(wf: &WalkForwardResult) -> String {
         <div class="period-card is">
             <h3>
                 <span>🧠 In-Sample (IS - Entrenamiento)</span>
-                <span class="purple">{is_trades} Trades</span>
+                <span class="purple" data-stat="card_is_trades">{is_trades} Trades</span>
             </h3>
             <div class="period-metrics">
                 <div class="p-metric">
                     <div class="lbl">Retorno Total</div>
-                    <div class="val {is_ret_color}">{is_ret:+0.2}%</div>
+                    <div class="val {is_ret_color}" data-stat="card_is_ret">{is_ret:+0.2}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Sharpe Ratio</div>
-                    <div class="val">{is_sharpe:.2}</div>
+                    <div class="val" data-stat="card_is_sharpe">{is_sharpe:.2}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Max Drawdown</div>
-                    <div class="val red">{is_dd:.2}%</div>
+                    <div class="val red" data-stat="card_is_dd">{is_dd:.2}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Profit Factor</div>
-                    <div class="val">{is_pf:.2}</div>
+                    <div class="val" data-stat="card_is_pf">{is_pf:.2}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Win Rate</div>
-                    <div class="val">{is_wr:.1}%</div>
+                    <div class="val" data-stat="card_is_wr">{is_wr:.1}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Consistencia R²</div>
-                    <div class="val">{is_r2:.3}</div>
+                    <div class="val" data-stat="card_is_r2">{is_r2:.3}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Score Compuesto</div>
-                    <div class="val purple">{is_composite:.2}</div>
+                    <div class="val purple" data-stat="card_is_comp">{is_composite:.2}</div>
                 </div>
             </div>
         </div>
@@ -97,36 +97,36 @@ pub fn render_comparison_cards(wf: &WalkForwardResult) -> String {
         <div class="period-card oos">
             <h3>
                 <span>🛡️ Out-of-Sample (OOS - Prueba Ciega)</span>
-                <span class="blue">{oos_trades} Trades</span>
+                <span class="blue" data-stat="card_oos_trades">{oos_trades} Trades</span>
             </h3>
             <div class="period-metrics">
                 <div class="p-metric">
                     <div class="lbl">Retorno Total</div>
-                    <div class="val {oos_ret_color}">{oos_ret:+0.2}%</div>
+                    <div class="val {oos_ret_color}" data-stat="card_oos_ret">{oos_ret:+0.2}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Sharpe Ratio</div>
-                    <div class="val">{oos_sharpe:.2}</div>
+                    <div class="val" data-stat="card_oos_sharpe">{oos_sharpe:.2}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Max Drawdown</div>
-                    <div class="val red">{oos_dd:.2}%</div>
+                    <div class="val red" data-stat="card_oos_dd">{oos_dd:.2}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Profit Factor</div>
-                    <div class="val">{oos_pf:.2}</div>
+                    <div class="val" data-stat="card_oos_pf">{oos_pf:.2}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Win Rate</div>
-                    <div class="val">{oos_wr:.1}%</div>
+                    <div class="val" data-stat="card_oos_wr">{oos_wr:.1}%</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Consistencia R²</div>
-                    <div class="val">{oos_r2:.3}</div>
+                    <div class="val" data-stat="card_oos_r2">{oos_r2:.3}</div>
                 </div>
                 <div class="p-metric">
                     <div class="lbl">Score Compuesto</div>
-                    <div class="val blue">{oos_composite:.2}</div>
+                    <div class="val blue" data-stat="card_oos_comp">{oos_composite:.2}</div>
                 </div>
             </div>
         </div>

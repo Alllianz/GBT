@@ -1,22 +1,14 @@
 use rusqlite::Connection;
-use crate::backtest::BacktestConfig;
-use crate::models::ModelConfig;
-use super::baseline_handler::BaselineHandler;
-use super::cart_handler::CartHandler;
-use super::config_handler::ConfigHandler;
+use crate::types::Timeframe;
+use super::complete_backtest_runner::CompleteBacktestRunner;
+use super::complete_timeframe_selector::CompleteTimeframeSelector;
 use super::db_handler::DbHandler;
-use super::forust_handler::ForustHandler;
-use super::hmm_hedge_handler::HmmHedgeHandler;
+use super::gbt_benchmark_runner::GbtBenchmarkRunner;
 use super::input_reader::InputReader;
+use super::live_handler::LiveHandler;
 use super::menu_printer::MenuPrinter;
-use super::native_gbdt_handler::NativeGbdtHandler;
-use super::random_forest_handler::RandomForestHandler;
-use super::treeboost_handler::TreeBoostHandler;
 
-pub struct InteractiveApp {
-    model_config: ModelConfig,
-    backtest_config: BacktestConfig,
-}
+pub struct InteractiveApp;
 
 impl Default for InteractiveApp {
     fn default() -> Self {
@@ -26,10 +18,7 @@ impl Default for InteractiveApp {
 
 impl InteractiveApp {
     pub fn new() -> Self {
-        Self {
-            model_config: ModelConfig::institutional(),
-            backtest_config: BacktestConfig::default(),
-        }
+        Self
     }
 
     pub async fn run(&mut self, conn: &mut Connection) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -39,55 +28,40 @@ impl InteractiveApp {
 
             match option.as_str() {
                 "1" => {
-                    // BUG-18: Capturar errores operacionales sin salir de la aplicación interactiva
-                    if let Err(e) = DbHandler::handle(conn).await {
+                    if let Err(e) = GbtBenchmarkRunner::run(conn, Timeframe::D1.as_db_str(), true, true) {
                         eprintln!("\n❌ Error durante la operación: {}\n", e);
                     }
                 }
                 "2" => {
-                    if let Err(e) = ForustHandler::handle(conn, &mut self.model_config, &self.backtest_config) {
+                    if let Err(e) = GbtBenchmarkRunner::run(conn, Timeframe::H4.as_db_str(), true, true) {
                         eprintln!("\n❌ Error durante la operación: {}\n", e);
                     }
                 }
                 "3" => {
-                    if let Err(e) = TreeBoostHandler::handle(conn, &mut self.model_config, &self.backtest_config) {
+                    if let Err(e) = GbtBenchmarkRunner::run(conn, Timeframe::H1.as_db_str(), true, true) {
                         eprintln!("\n❌ Error durante la operación: {}\n", e);
                     }
                 }
                 "4" => {
-                    if let Err(e) = NativeGbdtHandler::handle(conn, &self.model_config, &self.backtest_config) {
+                    let tfs = CompleteTimeframeSelector::prompt();
+                    if let Err(e) = CompleteBacktestRunner::run_with_timeframes(conn, &tfs, true, true) {
                         eprintln!("\n❌ Error durante la operación: {}\n", e);
                     }
                 }
                 "5" => {
-                    if let Err(e) = RandomForestHandler::handle(conn, &self.model_config, &self.backtest_config) {
+                    if let Err(e) = DbHandler::handle(conn).await {
                         eprintln!("\n❌ Error durante la operación: {}\n", e);
                     }
                 }
                 "6" => {
-                    if let Err(e) = CartHandler::handle(conn, &self.model_config, &self.backtest_config) {
-                        eprintln!("\n❌ Error durante la operación: {}\n", e);
-                    }
-                }
-                "7" => {
-                    if let Err(e) = BaselineHandler::handle(conn, &self.backtest_config) {
-                        eprintln!("\n❌ Error durante la operación: {}\n", e);
-                    }
-                }
-                "8" => {
-                    ConfigHandler::handle(&mut self.backtest_config);
-                }
-                "9" => {
-                    if let Err(e) = HmmHedgeHandler::handle(conn, &self.backtest_config) {
-                        eprintln!("\n❌ Error durante la operación: {}\n", e);
-                    }
+                    LiveHandler::handle_menu(conn).await;
                 }
                 "0" => {
                     println!("\n👋 Finalizando sesión de GBT. ¡Hasta luego!");
                     break;
                 }
                 _ => {
-                    println!("Opción no válida. Por favor, selecciona una opción entre 0 y 9.");
+                    println!("Opción no válida. Por favor, selecciona una opción entre 0 y 6.");
                 }
             }
         }

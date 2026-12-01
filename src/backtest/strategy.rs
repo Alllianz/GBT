@@ -15,6 +15,8 @@ pub trait Strategy: Send + Sync {
 
     fn sync_open_legs(&mut self, _long_open: bool, _short_open: bool) {}
 
+    fn on_warmup_end(&mut self) {}
+
     /// Limpia cualquier caché interno de predicciones o estado entre ejecuciones de backtest (ej. IS vs OOS)
     fn clear_cache(&mut self) {}
 }

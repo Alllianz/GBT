@@ -1,9 +1,11 @@
 use rusqlite::Connection;
 use crate::backtest::{BacktestConfig, BacktestEngine};
-use crate::features::TrainTestSplit;
+use crate::features::{
+    D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix, TrainTestSplit,
+};
 use crate::models::{TreeBoostModel, TreeBoostStrategy};
 use crate::storage::KlineRepository;
-use crate::types::{FitnessMetric, PositionSizing};
+use crate::types::{FitnessMetric, PositionSizing, Timeframe};
 use super::backtest_presenter::BacktestPresenter;
 use super::evolve::{EvaluatedCandidate, EvolveCandidate, EvolveReport, ModelGroupSpec};
 use super::threshold_calibration_helper::ThresholdCalibrationHelper;
@@ -54,7 +56,33 @@ impl GbtEvolveRunner {
                 .horizon
                 .max(group.secondary_model_cfg.as_ref().map_or(0, |s| s.horizon))
                 + 2;
-            let split = TrainTestSplit::split_chronological(&klines, 0.70, purge_bars)?;
+            let split = match tf {
+                Timeframe::H1 => TrainTestSplit::split_chronological_with_warmup(
+                    &klines,
+                    0.70,
+                    purge_bars,
+                    H1FeatureMatrix::WARMUP_BARS + 20,
+                )?,
+                Timeframe::M15 => TrainTestSplit::split_chronological_with_warmup(
+                    &klines,
+                    0.70,
+                    purge_bars,
+                    M15FeatureMatrix::WARMUP_BARS + 80,
+                )?,
+                _ => TrainTestSplit::split_chronological(&klines, 0.70, purge_bars)?,
+            };
+            let tf_warmup = match tf {
+                Timeframe::D1 => D1FeatureMatrix::WARMUP_BARS,
+                Timeframe::H4 => H4FeatureMatrix::WARMUP_BARS,
+                Timeframe::H1 => H1FeatureMatrix::WARMUP_BARS,
+                Timeframe::M15 => M15FeatureMatrix::WARMUP_BARS,
+                _ => 60,
+            };
+            let is_warmup_bars = if split.train_klines.len() >= tf_warmup + 2 {
+                tf_warmup
+            } else {
+                0
+            };
 
             if let Some(ref sec_cfg) = group.secondary_model_cfg {
                 println!(
@@ -90,13 +118,17 @@ impl GbtEvolveRunner {
                 );
             }
 
+            let mut calib_bt_cfg = base_bt_cfg.clone();
+            calib_bt_cfg.hedge_mode = true;
+
             let (model, opt_long, opt_short, best_fit, is_preds, oos_preds) =
                 if let Some(ref sec_cfg) = group.secondary_model_cfg {
                     let (model_a, model_b, opt_long, opt_short, best_fit) =
                         ThresholdCalibrationHelper::calibrate_and_train_ensemble_oof(
                             &split.train_klines,
                             &group.model_cfg,
-                            &base_bt_cfg,
+                            sec_cfg,
+                            &calib_bt_cfg,
                             group.primary_weight,
                             || TreeBoostModel::new(group.model_cfg.clone()).with_timeframe(Some(tf)),
                             || TreeBoostModel::new(sec_cfg.clone()).with_timeframe(Some(tf)),
@@ -122,7 +154,7 @@ impl GbtEvolveRunner {
                         ThresholdCalibrationHelper::calibrate_and_train_oof(
                             &split.train_klines,
                             &group.model_cfg,
-                            &base_bt_cfg,
+                            &calib_bt_cfg,
                             || TreeBoostModel::new(group.model_cfg.clone()).with_timeframe(Some(tf)),
                         )?;
                     let is_preds = model.predict_batch(&split.train_klines)?;
@@ -145,8 +177,11 @@ impl GbtEvolveRunner {
                 let is_bt_cfg = cand_bt_cfg.clone();
                 strategy.set_hedge_config(cand.hedge_cfg);
                 strategy.set_cached_predictions(is_preds.clone());
-                let is_res = BacktestEngine::new(is_bt_cfg)
-                    .run(&mut strategy, &split.train_klines)?;
+                let is_res = BacktestEngine::new(is_bt_cfg).run_with_warmup(
+                    &mut strategy,
+                    &split.train_klines,
+                    is_warmup_bars,
+                )?;
 
                 let oos_res = if is_res.metrics.final_capital > 0.0 {
                     let mut oos_bt_cfg = cand_bt_cfg.clone();
@@ -163,6 +198,7 @@ impl GbtEvolveRunner {
                 };
 
                 evaluated.push(EvaluatedCandidate::score(
+                    tf,
                     cand,
                     &group.label,
                     &calibrated_model_cfg,

@@ -9,16 +9,29 @@ pub struct StagnationStats {
     pub avg_recovery_bars: f64,
 }
 
+fn resolve_initial_peak(equity_curve: &[EquityPoint], initial_capital: Option<f64>) -> f64 {
+    if let Some(cap) = initial_capital.filter(|c| c.is_finite() && *c > 0.0) {
+        cap
+    } else if equity_curve[0].equity.is_finite() {
+        equity_curve[0].equity
+    } else {
+        0.0
+    }
+}
+
 pub fn compute_stagnation_stats(equity_curve: &[EquityPoint]) -> StagnationStats {
+    compute_stagnation_stats_with_initial_capital(equity_curve, None)
+}
+
+pub fn compute_stagnation_stats_with_initial_capital(
+    equity_curve: &[EquityPoint],
+    initial_capital: Option<f64>,
+) -> StagnationStats {
     if equity_curve.is_empty() {
         return StagnationStats::default();
     }
 
-    let mut peak = if equity_curve[0].equity.is_finite() {
-        equity_curve[0].equity
-    } else {
-        0.0
-    };
+    let mut peak = resolve_initial_peak(equity_curve, initial_capital);
     let mut current_underwater = 0usize;
     let mut max_underwater = 0usize;
     let mut total_underwater = 0usize;
@@ -26,22 +39,20 @@ pub fn compute_stagnation_stats(equity_curve: &[EquityPoint]) -> StagnationStats
     let mut episode_count = 0usize;
     let mut episode_bars_sum = 0usize;
 
-    for (idx, pt) in equity_curve.iter().enumerate() {
-        if idx > 0 {
-            let eq = if pt.equity.is_finite() {
-                pt.equity
-            } else {
-                peak
-            };
-            if eq > peak {
-                peak = eq;
-                current_underwater = 0;
-            } else {
-                current_underwater += 1;
-                if current_underwater > max_underwater {
-                    max_underwater = current_underwater;
-                }
+    for pt in equity_curve {
+        let eq = if pt.equity.is_finite() {
+            pt.equity
+        } else {
+            peak
+        };
+        if eq < peak {
+            current_underwater += 1;
+            if current_underwater > max_underwater {
+                max_underwater = current_underwater;
             }
+        } else {
+            peak = eq;
+            current_underwater = 0;
         }
 
         let dd_pct = if pt.drawdown_pct.is_finite() {
@@ -83,32 +94,35 @@ pub fn compute_stagnation_stats(equity_curve: &[EquityPoint]) -> StagnationStats
 }
 
 pub fn max_stagnation_ratio(equity_curve: &[EquityPoint]) -> (usize, f64) {
+    max_stagnation_ratio_with_initial_capital(equity_curve, None)
+}
+
+pub fn max_stagnation_ratio_with_initial_capital(
+    equity_curve: &[EquityPoint],
+    initial_capital: Option<f64>,
+) -> (usize, f64) {
     if equity_curve.is_empty() {
         return (0, 0.0);
     }
 
-    let mut peak = if equity_curve[0].equity.is_finite() {
-        equity_curve[0].equity
-    } else {
-        0.0
-    };
+    let mut peak = resolve_initial_peak(equity_curve, initial_capital);
     let mut current_underwater = 0usize;
     let mut max_underwater = 0usize;
 
-    for pt in equity_curve.iter().skip(1) {
+    for pt in equity_curve {
         let eq = if pt.equity.is_finite() {
             pt.equity
         } else {
             peak
         };
-        if eq > peak {
-            peak = eq;
-            current_underwater = 0;
-        } else {
+        if eq < peak {
             current_underwater += 1;
             if current_underwater > max_underwater {
                 max_underwater = current_underwater;
             }
+        } else {
+            peak = eq;
+            current_underwater = 0;
         }
     }
 
@@ -174,5 +188,32 @@ mod tests {
         assert!((stats.total_underwater_ratio - (6.0 / 12.0)).abs() < 1e-12);
         assert_eq!(stats.episode_count, 1);
         assert!((stats.avg_recovery_bars - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_flat_bars_at_peak_are_not_counted_as_underwater() {
+        let curve = vec![
+            pt(0, 100.0),
+            pt(1, 100.0),
+            pt(2, 100.0),
+            pt(3, 95.0),
+            pt(4, 100.0),
+            pt(5, 100.0),
+        ];
+        let (bars, ratio) = max_stagnation_ratio(&curve);
+        assert_eq!(bars, 1);
+        assert!((ratio - (1.0 / 6.0)).abs() < 1e-12);
+        let stats = compute_stagnation_stats(&curve);
+        assert_eq!(stats.max_underwater_bars, 1);
+    }
+
+    #[test]
+    fn test_stagnation_initial_capital_peak_initialization() {
+        let curve = vec![pt(0, 95.0), pt(1, 98.0), pt(2, 100.0)];
+        let (bars_none, _) = max_stagnation_ratio(&curve);
+        assert_eq!(bars_none, 0);
+        let (bars_cap, ratio_cap) = max_stagnation_ratio_with_initial_capital(&curve, Some(100.0));
+        assert_eq!(bars_cap, 2);
+        assert!((ratio_cap - (2.0 / 3.0)).abs() < 1e-12);
     }
 }

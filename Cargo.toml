@@ -23,3 +23,6 @@ thiserror = "2.0"
 forust-ml = "0.7.0"
 treeboost = "0.1.2"
 polars = { version = "0.54.4", default-features = false, features = ["performant"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"

@@ -1,15 +1,24 @@
 use polars::prelude::*;
+use std::path::Path;
 use treeboost::learner::TreeConfig;
 use treeboost::model::{
     AutoBuilder, AutoConfig, AutoModel, BoostingMode, FeatureEngineeringMode, ModeSelection,
-    TuningLevel, UniversalConfig,
+    TuningLevel, UniversalConfig, UniversalModel,
 };
-use crate::features::{FeatureMatrix, H4FeatureMatrix, VolScaledLabeler};
+use crate::features::{
+    D1FeatureMatrix, FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix,
+    VolScaledLabeler,
+};
 use crate::types::{Kline, Timeframe};
 use super::model_config::ModelConfig;
 
+enum TreeBoostInner {
+    Trained(AutoModel),
+    Loaded(UniversalModel),
+}
+
 pub struct TreeBoostModel {
-    model: Option<AutoModel>,
+    model: Option<TreeBoostInner>,
     config: ModelConfig,
     timeframe: Option<Timeframe>,
 }
@@ -32,46 +41,78 @@ impl TreeBoostModel {
         self.timeframe
     }
 
-    fn is_h4(&self) -> bool {
-        matches!(self.timeframe, Some(Timeframe::H4))
-    }
-
     fn feature_names(&self) -> &'static [&'static str] {
-        if self.is_h4() {
-            &H4FeatureMatrix::FEATURE_NAMES
-        } else {
-            &FeatureMatrix::FEATURE_NAMES
+        match self.timeframe {
+            Some(Timeframe::D1) => &D1FeatureMatrix::FEATURE_NAMES,
+            Some(Timeframe::H4) => &H4FeatureMatrix::FEATURE_NAMES,
+            Some(Timeframe::H1) => &H1FeatureMatrix::FEATURE_NAMES,
+            Some(Timeframe::M15) => &M15FeatureMatrix::FEATURE_NAMES,
+            _ => &FeatureMatrix::FEATURE_NAMES,
         }
     }
 
     fn num_features(&self) -> usize {
-        if self.is_h4() {
-            H4FeatureMatrix::num_features()
-        } else {
-            FeatureMatrix::num_features()
+        match self.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::num_features(),
+            Some(Timeframe::H4) => H4FeatureMatrix::num_features(),
+            Some(Timeframe::H1) => H1FeatureMatrix::num_features(),
+            Some(Timeframe::M15) => M15FeatureMatrix::num_features(),
+            _ => FeatureMatrix::num_features(),
         }
     }
 
     fn build_features(&self, klines: &[Kline]) -> (Vec<f64>, usize, usize, usize) {
-        if self.is_h4() {
-            let (matrix_flat, rows) = H4FeatureMatrix::build(klines);
-            (
-                matrix_flat,
-                rows,
-                H4FeatureMatrix::num_features(),
-                H4FeatureMatrix::WARMUP_BARS,
-            )
-        } else {
-            let (matrix_flat, rows) = FeatureMatrix::build(klines);
-            (matrix_flat, rows, FeatureMatrix::num_features(), 60)
+        match self.timeframe {
+            Some(Timeframe::D1) => {
+                let (matrix_flat, rows) = D1FeatureMatrix::build(klines);
+                (
+                    matrix_flat,
+                    rows,
+                    D1FeatureMatrix::num_features(),
+                    D1FeatureMatrix::WARMUP_BARS,
+                )
+            }
+            Some(Timeframe::H4) => {
+                let (matrix_flat, rows) = H4FeatureMatrix::build(klines);
+                (
+                    matrix_flat,
+                    rows,
+                    H4FeatureMatrix::num_features(),
+                    H4FeatureMatrix::WARMUP_BARS,
+                )
+            }
+            Some(Timeframe::H1) => {
+                let (matrix_flat, rows) = H1FeatureMatrix::build(klines);
+                (
+                    matrix_flat,
+                    rows,
+                    H1FeatureMatrix::num_features(),
+                    H1FeatureMatrix::WARMUP_BARS,
+                )
+            }
+            Some(Timeframe::M15) => {
+                let (matrix_flat, rows) = M15FeatureMatrix::build(klines);
+                (
+                    matrix_flat,
+                    rows,
+                    M15FeatureMatrix::num_features(),
+                    M15FeatureMatrix::WARMUP_BARS,
+                )
+            }
+            _ => {
+                let (matrix_flat, rows) = FeatureMatrix::build(klines);
+                (matrix_flat, rows, FeatureMatrix::num_features(), 60)
+            }
         }
     }
 
     pub fn train(&mut self, train_klines: &[Kline]) -> Result<(), String> {
-        let min_klines = if self.is_h4() {
-            H4FeatureMatrix::WARMUP_BARS
-        } else {
-            60
+        let min_klines = match self.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
+            _ => 60,
         };
         if train_klines.len() < min_klines {
             return Err(format!(
@@ -193,7 +234,7 @@ impl TreeBoostModel {
         let trained_auto_model = AutoModel::from_build_result(build_result)
             .map_err(|e| format!("Error construyendo AutoModel desde BuildResult: {:?}", e))?;
 
-        self.model = Some(trained_auto_model);
+        self.model = Some(TreeBoostInner::Trained(trained_auto_model));
         Ok(())
     }
 
@@ -221,6 +262,14 @@ impl TreeBoostModel {
         u_cfg
     }
 
+    fn predict_df_inner(inner: &TreeBoostInner, df: &DataFrame) -> Result<Vec<f32>, String> {
+        match inner {
+            TreeBoostInner::Trained(m) => m.predict(df),
+            TreeBoostInner::Loaded(m) => m.predict_df(df),
+        }
+        .map_err(|e| format!("Error en inferencia de TreeBoost: {:?}", e))
+    }
+
     pub fn predict_single(&self, feature_vec: &[f64]) -> Result<f64, String> {
         let model = self.model.as_ref().ok_or_else(|| "Modelo TreeBoost no entrenado".to_string())?;
         let f_dim = self.num_features();
@@ -243,9 +292,7 @@ impl TreeBoostModel {
         let df = DataFrame::new(1, columns)
             .map_err(|e| format!("Error creando DataFrame de inferencia: {:?}", e))?;
 
-        let preds = model
-            .predict(&df)
-            .map_err(|e| format!("Error en inferencia de TreeBoost: {:?}", e))?;
+        let preds = Self::predict_df_inner(model, &df)?;
 
         preds
             .first()
@@ -261,7 +308,7 @@ impl TreeBoostModel {
     }
 
     pub fn predict_batch(&self, klines: &[Kline]) -> Result<Vec<f64>, String> {
-        if self.model.is_none() {
+        if !self.is_trained() {
             return Err("Modelo TreeBoost no entrenado".to_string());
         }
         let (matrix_flat, rows, f_dim, _) = self.build_features(klines);
@@ -302,9 +349,7 @@ impl TreeBoostModel {
         let df = DataFrame::new(rows, columns)
             .map_err(|e| format!("Error creando DataFrame de inferencia batch: {:?}", e))?;
 
-        let preds = model
-            .predict(&df)
-            .map_err(|e| format!("Error en inferencia batch de TreeBoost: {:?}", e))?;
+        let preds = Self::predict_df_inner(model, &df)?;
 
         Ok(preds
             .into_iter()
@@ -319,8 +364,42 @@ impl TreeBoostModel {
             .collect())
     }
 
+    pub fn save_model(&self, path: &Path) -> Result<(), String> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| "Modelo TreeBoost no entrenado".to_string())?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Error creando directorio para modelo {:?}: {}", parent, e))?;
+            }
+        }
+        match model {
+            TreeBoostInner::Trained(m) => m.save(path),
+            TreeBoostInner::Loaded(m) => m.save(path),
+        }
+        .map_err(|e| format!("Error guardando modelo TreeBoost en {:?}: {:?}", path, e))
+    }
+
+    pub fn load_from_path(
+        path: &Path,
+        mut config: ModelConfig,
+        long_th: f64,
+        short_th: f64,
+    ) -> Result<Self, String> {
+        config.set_thresholds(long_th, short_th);
+        let loaded = UniversalModel::load(path)
+            .map_err(|e| format!("Error cargando modelo TreeBoost desde {:?}: {:?}", path, e))?;
+        Ok(Self {
+            model: Some(TreeBoostInner::Loaded(loaded)),
+            config,
+            timeframe: None,
+        })
+    }
+
     pub fn is_trained(&self) -> bool {
-        self.model.is_some()
+        matches!(self.model, Some(TreeBoostInner::Trained(_)) | Some(TreeBoostInner::Loaded(_)))
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -466,6 +545,39 @@ mod tests {
         let u_capped = max_reg_model.build_universal_config(4000);
         assert_eq!(u_capped.tree_config.min_samples_leaf, 160);
         assert!((u_capped.tree_config.lambda - 80.0).abs() < 1e-6);
+
+        let m15_model = TreeBoostModel::new(ModelConfig::for_timeframe(Timeframe::M15))
+            .with_timeframe(Some(Timeframe::M15));
+        assert_eq!(m15_model.build_universal_config(40).tree_config.min_samples_leaf, 40);
+        assert_eq!(m15_model.build_universal_config(1600).tree_config.min_samples_leaf, 64);
+        assert_eq!(m15_model.build_universal_config(10_000).tree_config.min_samples_leaf, 160);
+    }
+
+    #[test]
+    fn test_treeboost_d1_train_and_predict() {
+        let mut cfg = ModelConfig::for_timeframe(Timeframe::D1);
+        cfg.horizon = 3;
+        let mut model = TreeBoostModel::new(cfg).with_timeframe(Some(Timeframe::D1));
+        let klines: Vec<Kline> = (0..180)
+            .map(|i| {
+                let p = 100.0 + (i as f64 * 0.15).sin() * 3.0;
+                Kline {
+                    timestamp: (i as i64 + 1) * 86400,
+                    open: p,
+                    high: p + 1.0,
+                    low: p - 1.0,
+                    close: p + 0.2,
+                    volume: 1000.0 + (i as f64) * 5.0,
+                }
+            })
+            .collect();
+        model.train(&klines).expect("D1 TreeBoost training should succeed");
+        let preds = model.predict_batch(&klines).expect("D1 predict_batch should succeed");
+        assert_eq!(preds.len(), klines.len());
+        let single_vec = D1FeatureMatrix::extract_single_vector(&klines, 120).unwrap();
+        let single_pred = model.predict_single(&single_vec).expect("D1 predict_single should succeed");
+        assert!(single_pred.is_finite());
+        assert!(model.predict_single(&[0.0; 13]).is_err());
     }
 
     #[test]
@@ -547,5 +659,51 @@ mod tests {
 
         let f_dim = FeatureMatrix::num_features();
         assert!(model.predict_from_matrix(&vec![0.0; f_dim + 1], f_dim).is_err());
+    }
+
+    #[test]
+    fn test_treeboost_save_and_load_roundtrip() {
+        let mut cfg = ModelConfig::for_timeframe(Timeframe::H4);
+        cfg.horizon = 18;
+        let mut model = TreeBoostModel::new(cfg.clone()).with_timeframe(Some(Timeframe::H4));
+        let klines: Vec<Kline> = (0..260)
+            .map(|i| {
+                let p = 100.0 + (i as f64 * 0.15).sin() * 3.0;
+                Kline {
+                    timestamp: (i as i64 + 1) * 14400,
+                    open: p,
+                    high: p + 1.0,
+                    low: p - 1.0,
+                    close: p + 0.2,
+                    volume: 1000.0 + (i as f64) * 5.0,
+                }
+            })
+            .collect();
+        model.train(&klines).unwrap();
+        let orig_preds = model.predict_batch(&klines).unwrap();
+
+        let tmp_path = std::env::temp_dir().join("gbt_test_treeboost_roundtrip.rkyv");
+        let _ = std::fs::remove_file(&tmp_path);
+        model.save_model(&tmp_path).unwrap();
+
+        let loaded = TreeBoostModel::load_from_path(&tmp_path, cfg, 0.0042, -0.0038)
+            .unwrap()
+            .with_timeframe(Some(Timeframe::H4));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert!(loaded.is_trained());
+        assert!((loaded.config().long_threshold - 0.0042).abs() < 1e-12);
+        assert!((loaded.config().short_threshold - (-0.0038)).abs() < 1e-12);
+
+        let loaded_preds = loaded.predict_batch(&klines).unwrap();
+        assert_eq!(orig_preds.len(), loaded_preds.len());
+        for (a, b) in orig_preds.iter().zip(loaded_preds.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        let single_vec = H4FeatureMatrix::extract_single_vector(&klines, 200).unwrap();
+        let orig_single = model.predict_single(&single_vec).unwrap();
+        let loaded_single = loaded.predict_single(&single_vec).unwrap();
+        assert!((orig_single - loaded_single).abs() < 1e-6);
     }
 }

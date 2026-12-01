@@ -1,4 +1,7 @@
-use crate::features::{FeatureMatrix, H4FeatureMatrix, PurgedKFold, TripleBarrierLabeler, VolScaledLabeler};
+use crate::features::{
+    D1FeatureMatrix, FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix,
+    PurgedKFold, TripleBarrierLabeler, VolScaledLabeler,
+};
 use crate::types::{Kline, Timeframe};
 use super::oof_prediction_result::OofPredictionResult;
 use super::purged_cv_config::PurgedCvConfig;
@@ -24,15 +27,29 @@ impl PurgedCvRunner {
     {
         let total_samples = klines.len();
         let mut probe_model = Some(model_factory());
-        let is_h4 = matches!(self.config.timeframe, Some(Timeframe::H4))
-            || probe_model
-                .as_ref()
-                .is_some_and(|m| matches!(m.timeframe(), Some(Timeframe::H4)));
+        let resolved_tf = self
+            .config
+            .timeframe
+            .or_else(|| probe_model.as_ref().and_then(|m| m.timeframe()));
+        let is_d1 = matches!(resolved_tf, Some(Timeframe::D1));
+        let is_h4 = matches!(resolved_tf, Some(Timeframe::H4));
+        let is_h1 = matches!(resolved_tf, Some(Timeframe::H1));
+        let is_m15 = matches!(resolved_tf, Some(Timeframe::M15));
         let use_vol_scaled = self.config.use_vol_scaled_labels
             || probe_model
                 .as_ref()
                 .is_some_and(|m| m.uses_vol_scaled_target());
-        let min_samples = if is_h4 { H4FeatureMatrix::WARMUP_BARS } else { 50 };
+        let min_samples = if is_d1 {
+            D1FeatureMatrix::WARMUP_BARS
+        } else if is_h4 {
+            H4FeatureMatrix::WARMUP_BARS
+        } else if is_h1 {
+            H1FeatureMatrix::WARMUP_BARS
+        } else if is_m15 {
+            M15FeatureMatrix::WARMUP_BARS
+        } else {
+            50
+        };
         if total_samples < min_samples {
             return Err(format!(
                 "Muestras insuficientes ({}) para ejecutar Purged CV (mínimo {})",
@@ -40,9 +57,18 @@ impl PurgedCvRunner {
             ));
         }
 
-        let (matrix_flat, total_rows, f_dim, warmup_bars) = if is_h4 {
+        let (matrix_flat, total_rows, f_dim, warmup_bars) = if is_d1 {
+            let (m, r) = D1FeatureMatrix::build(klines);
+            (m, r, D1FeatureMatrix::num_features(), D1FeatureMatrix::WARMUP_BARS)
+        } else if is_h4 {
             let (m, r) = H4FeatureMatrix::build(klines);
             (m, r, H4FeatureMatrix::num_features(), H4FeatureMatrix::WARMUP_BARS)
+        } else if is_h1 {
+            let (m, r) = H1FeatureMatrix::build(klines);
+            (m, r, H1FeatureMatrix::num_features(), H1FeatureMatrix::WARMUP_BARS)
+        } else if is_m15 {
+            let (m, r) = M15FeatureMatrix::build(klines);
+            (m, r, M15FeatureMatrix::num_features(), M15FeatureMatrix::WARMUP_BARS)
         } else {
             let (m, r) = FeatureMatrix::build(klines);
             (m, r, FeatureMatrix::num_features(), 60)
@@ -328,5 +354,36 @@ mod tests {
 
         assert_eq!(result.warmup_bars, H4FeatureMatrix::WARMUP_BARS);
         assert_eq!(result.valid_predictions_count, n - H4FeatureMatrix::WARMUP_BARS);
+    }
+
+    #[test]
+    fn test_purged_cv_treeboost_d1() {
+        let n = 320;
+        let klines: Vec<Kline> = (0..n)
+            .map(|i| {
+                let p = 100.0 + (i as f64 * 0.07).sin() * 6.0;
+                Kline {
+                    timestamp: (i as i64 + 1) * 86400,
+                    open: p,
+                    high: p + 1.5,
+                    low: p - 1.5,
+                    close: p + 0.25,
+                    volume: 1000.0 + (i as f64) * 3.0,
+                }
+            })
+            .collect();
+
+        let m_cfg = crate::models::ModelConfig::for_timeframe(Timeframe::D1);
+        let cv_cfg = PurgedCvConfig::new(3, m_cfg.horizon, 15).with_timeframe(Some(Timeframe::D1));
+        let runner = PurgedCvRunner::new(cv_cfg);
+
+        let result = runner
+            .run_cv(&klines, || {
+                crate::models::TreeBoostModel::new(m_cfg.clone()).with_timeframe(Some(Timeframe::D1))
+            })
+            .expect("Purged CV con TreeBoost D1 debe ejecutarse exitosamente");
+
+        assert_eq!(result.warmup_bars, D1FeatureMatrix::WARMUP_BARS);
+        assert_eq!(result.valid_predictions_count, n - D1FeatureMatrix::WARMUP_BARS);
     }
 }

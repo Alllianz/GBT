@@ -1,6 +1,6 @@
 use crate::backtest::{
-    compute_stagnation_stats, BacktestResult, EquityPoint, MetricsCalculator, RobustnessCalculator,
-    WalkForwardResult,
+    compute_stagnation_stats_with_initial_capital, BacktestResult, EquityPoint, MetricsCalculator,
+    RobustnessCalculator, WalkForwardResult,
 };
 use crate::models::{ModelConfig, TreeBoostHedgeConfig};
 use crate::types::{CompletedTrade, FitnessMetric, Timeframe, TradeRegime};
@@ -118,6 +118,7 @@ impl EvaluatedCandidate {
 
     #[allow(clippy::too_many_arguments)]
     pub fn score(
+        tf: Timeframe,
         cand: &EvolveCandidate,
         group_label: &str,
         model_cfg: &ModelConfig,
@@ -127,7 +128,10 @@ impl EvaluatedCandidate {
         is_res: BacktestResult,
         oos_res: Option<BacktestResult>,
     ) -> Self {
-        let is_stag_stats = compute_stagnation_stats(&is_res.equity_curve);
+        let is_stag_stats = compute_stagnation_stats_with_initial_capital(
+            &is_res.equity_curve,
+            Some(is_res.metrics.initial_capital),
+        );
         let is_stag = is_stag_stats.max_stagnation_ratio;
         let is_underwater_freq = is_stag_stats.total_underwater_ratio;
         let is_liq = is_res
@@ -161,7 +165,10 @@ impl EvaluatedCandidate {
             oos_dual_regime_score,
         ) = match oos_res.as_ref() {
             Some(oos) => {
-                let oos_stag_stats = compute_stagnation_stats(&oos.equity_curve);
+                let oos_stag_stats = compute_stagnation_stats_with_initial_capital(
+                    &oos.equity_curve,
+                    Some(oos.metrics.initial_capital),
+                );
                 let stag = oos_stag_stats.max_stagnation_ratio;
                 let uwf = oos_stag_stats.total_underwater_ratio;
                 let liq = oos
@@ -178,8 +185,9 @@ impl EvaluatedCandidate {
         };
 
         let is_m = &is_res.metrics;
+        let min_trades = if tf == Timeframe::D1 { 45 } else { 120 };
 
-        let passes_gate = is_m.total_trades >= 120
+        let passes_gate = is_m.total_trades >= min_trades
             && is_m.net_profit_pct > 0.0
             && is_m.final_capital > 0.0;
 
@@ -359,6 +367,7 @@ mod tests {
             single_trades.push(sample_trade(10.0, TradeRegime::PrimaryTrend));
         }
         let single_ev = EvaluatedCandidate::score(
+            Timeframe::H4,
             &cand,
             "g",
             &model_cfg,
@@ -375,6 +384,7 @@ mod tests {
             dual_trades.push(sample_trade(10.0, TradeRegime::MeanReversionHedge));
         }
         let dual_ev = EvaluatedCandidate::score(
+            Timeframe::H4,
             &cand,
             "g",
             &model_cfg,
@@ -420,5 +430,76 @@ mod tests {
             .map(|(i, &eq)| EquityPoint::new((i as i64 + 1) * 3600, i, eq, eq, 0.0, 0.0))
             .collect();
         assert!((is_half_consistency(&steady) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_d1_gate_min_trades_45() {
+        let cand = EvolveCandidate {
+            id: 1,
+            group_idx: 0,
+            label: "d1_test".to_string(),
+            is_baseline: false,
+            hedge_cfg: TreeBoostHedgeConfig::for_timeframe(Some(Timeframe::D1), true),
+            position_sizing: None,
+        };
+        let model_cfg = ModelConfig::for_timeframe(Timeframe::D1);
+
+        let trades_44: Vec<CompletedTrade> = (0..44)
+            .map(|i| {
+                let r = if i % 2 == 0 {
+                    TradeRegime::PrimaryTrend
+                } else {
+                    TradeRegime::MeanReversionHedge
+                };
+                sample_trade(10.0, r)
+            })
+            .collect();
+        let ev_44 = EvaluatedCandidate::score(
+            Timeframe::D1,
+            &cand,
+            "g",
+            &model_cfg,
+            0.002,
+            -0.002,
+            0.8,
+            sample_backtest(trades_44),
+            None,
+        );
+        assert!(!ev_44.passes_gate);
+
+        let trades_45: Vec<CompletedTrade> = (0..45)
+            .map(|i| {
+                let r = if i % 2 == 0 {
+                    TradeRegime::PrimaryTrend
+                } else {
+                    TradeRegime::MeanReversionHedge
+                };
+                sample_trade(10.0, r)
+            })
+            .collect();
+        let ev_45_d1 = EvaluatedCandidate::score(
+            Timeframe::D1,
+            &cand,
+            "g",
+            &model_cfg,
+            0.002,
+            -0.002,
+            0.8,
+            sample_backtest(trades_45.clone()),
+            None,
+        );
+        let ev_45_h4 = EvaluatedCandidate::score(
+            Timeframe::H4,
+            &cand,
+            "g",
+            &model_cfg,
+            0.002,
+            -0.002,
+            0.8,
+            sample_backtest(trades_45),
+            None,
+        );
+        assert!(ev_45_d1.passes_gate);
+        assert!(!ev_45_h4.passes_gate);
     }
 }

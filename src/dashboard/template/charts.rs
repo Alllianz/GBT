@@ -350,7 +350,7 @@ pub fn render_charts_containers() -> &'static str {
     "#
 }
 
-pub fn render_charts_script(series: &TimelineSeries) -> String {
+pub fn render_charts_script(series: &TimelineSeries, stats_json: &str) -> String {
     let base_capital = series.base_capital;
     let labels_str = series.labels.join(",");
     let is_eq_str = series.is_equity.join(",");
@@ -431,6 +431,7 @@ pub fn render_charts_script(series: &TimelineSeries) -> String {
         const labels = [{labels_str}];
         const baseCapital = {base_capital:.2};
         const hasPurge = {has_purge};
+        const capitalModeStats = {stats_json};
 
         const nominalEquityDatasets = [
             [{is_eq_str}],
@@ -739,6 +740,60 @@ pub fn render_charts_script(series: &TimelineSeries) -> String {
                     ? 'Replay compuesto (fracción de capital total · t ≤ T)'
                     : 'Base normalizada (Nominal fijo · t ≤ T)';
             }}
+            syncCapitalModeStats(capitalMode);
+        }}
+
+        function syncCapitalModeStats(mode) {{
+            const modeData = capitalModeStats && capitalModeStats[mode];
+            if (!modeData) return;
+
+            if (modeData.stats) {{
+                document.querySelectorAll('[data-stat]').forEach(el => {{
+                    const key = el.getAttribute('data-stat');
+                    const entry = modeData.stats[key];
+                    if (!entry) return;
+                    const target = el.querySelector('strong') || el;
+                    target.textContent = entry.text;
+                    el.classList.remove('pos', 'neg');
+                    if (entry.cls === 'pos') {{
+                        el.classList.add('pos', 'green');
+                        el.classList.remove('red');
+                    }} else if (entry.cls === 'neg') {{
+                        el.classList.add('neg', 'red');
+                        el.classList.remove('green');
+                    }}
+                }});
+            }}
+
+            if (modeData.trades) {{
+                const scopes = [
+                    {{ key: 'is', container: document.getElementById('is-tab') }},
+                    {{ key: 'oos', container: document.getElementById('oos-tab') }}
+                ];
+                scopes.forEach(s => {{
+                    const list = modeData.trades[s.key];
+                    if (!s.container || !Array.isArray(list)) return;
+                    s.container.querySelectorAll('tr[data-trade-scope][data-trade-idx]').forEach(row => {{
+                        const idx = Number(row.getAttribute('data-trade-idx'));
+                        const tr = list[idx];
+                        if (!tr) return;
+                        const pnlCell = row.querySelector('[data-trade-field="pnl"]');
+                        if (pnlCell) {{
+                            pnlCell.textContent = tr.pnl_text;
+                            pnlCell.classList.remove('pos', 'neg', 'green', 'red');
+                            if (tr.pnl_cls === 'pos') {{
+                                pnlCell.classList.add('pos', 'green');
+                            }} else if (tr.pnl_cls === 'neg') {{
+                                pnlCell.classList.add('neg', 'red');
+                            }}
+                        }}
+                        const commCell = row.querySelector('[data-trade-field="comm"]');
+                        if (commCell) {{
+                            commCell.textContent = tr.comm_text;
+                        }}
+                    }});
+                }});
+            }}
         }}
 
         function toggleEquityScale() {{
@@ -825,10 +880,12 @@ mod tests {
         assert!(series.purge_dd.is_some());
         assert!(series.pct_purge_equity.is_some());
         assert!(series.pct_purge_dd.is_some());
-        let script = render_charts_script(&series);
+        let script = render_charts_script(&series, "{}");
         assert!(script.contains("Purga / Embargo"));
         assert!(script.contains("toggleEquityScale"));
         assert!(script.contains("toggleCapitalMode"));
+        assert!(script.contains("syncCapitalModeStats"));
+        assert!(script.contains("capitalModeStats"));
         assert!(script.contains("Recta IS (Inicio ➔ Fin)"));
         assert!(script.contains("Recta OOS (Inicio ➔ Fin)"));
         assert!(script.contains("Recta Global (IS Inicio ➔ OOS Fin)"));

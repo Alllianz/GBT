@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 use crate::backtest::{BacktestConfig, BacktestEngine, Strategy};
-use crate::features::H4FeatureMatrix;
+use crate::features::{D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix};
 use crate::types::{FitnessMetric, Kline, Signal, SignalDirection, Timeframe};
 use super::adaptive_threshold_grid::AdaptiveThresholdGrid;
 
@@ -83,7 +83,10 @@ impl ThresholdOptimizer {
         base_config: &BacktestConfig,
     ) -> (f64, f64, f64) {
         let warmup_bars = match base_config.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
             Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
             _ => 60,
         };
         if in_sample_predictions.is_empty()
@@ -195,11 +198,13 @@ mod tests {
             .map(|i| if i % 10 < 5 { 0.0008 } else { -0.0008 })
             .collect();
 
+        let mut cfg = BacktestConfig::default();
+        cfg.timeframe = Some(Timeframe::M5);
         let (th_long, th_short, _score) = ThresholdOptimizer::optimize_in_sample(
             &preds,
             &klines,
             FitnessMetric::SharpeRatio,
-            &BacktestConfig::default(),
+            &cfg,
         );
 
         assert!(th_long > 0.0, "tau_long debe ser positivo");

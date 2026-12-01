@@ -432,6 +432,22 @@ impl Strategy for HmmDualHedgeStrategy {
         self.reset_runtime_state();
     }
 
+    fn sync_open_legs(&mut self, long_open: bool, short_open: bool) {
+        let mut invalidated = false;
+        if !long_open && self.mr_long_active {
+            self.mr_long_active = false;
+            invalidated = true;
+        }
+        if !short_open && self.mr_short_active {
+            self.mr_short_active = false;
+            invalidated = true;
+        }
+        if invalidated {
+            self.last_hedge_idx = None;
+            self.last_hedge_signal = None;
+        }
+    }
+
     fn evaluate(&mut self, history: &[Kline], current_idx: usize) -> Signal {
         if current_idx >= history.len() {
             return Signal::flat(0);
@@ -749,5 +765,18 @@ mod tests {
 
         assert!(fitted_at_idx.len() >= 3);
         assert!(fitted_at_idx.windows(2).all(|w| w[1] - w[0] >= cfg.hmm_config.refit_interval));
+    }
+
+    #[test]
+    fn test_sync_open_legs_clears_mr_active_flags() {
+        let mut strat = HmmDualHedgeStrategy::new(test_config());
+        strat.mr_long_active = true;
+        strat.mr_short_active = true;
+        strat.sync_open_legs(true, false);
+        assert!(strat.mr_long_active());
+        assert!(!strat.mr_short_active());
+        strat.sync_open_legs(false, false);
+        assert!(!strat.mr_long_active());
+        assert!(!strat.mr_short_active());
     }
 }

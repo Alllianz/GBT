@@ -1,5 +1,5 @@
 use crate::backtest::BacktestConfig;
-use crate::features::H4FeatureMatrix;
+use crate::features::{D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix};
 use crate::microstructure::OrderExecutionType;
 use crate::models::validation::{
     OofCalibrationPipeline, PurgedCvConfig, PurgedCvRunner, TrainableModel,
@@ -15,7 +15,8 @@ impl ThresholdCalibrationHelper {
         let embargo_bars = match bt_cfg.timeframe {
             Some(Timeframe::D1) => 15,
             Some(Timeframe::H4) => 90,
-            Some(Timeframe::H1) => 48,
+            Some(Timeframe::H1) => 360,
+            Some(Timeframe::M15) => 1440,
             _ => 30,
         };
         PurgedCvConfig::new(5, m_cfg.horizon, embargo_bars)
@@ -55,6 +56,7 @@ impl ThresholdCalibrationHelper {
     pub fn calibrate_and_train_ensemble_oof<M, F1, F2>(
         train_klines: &[Kline],
         primary_cfg: &ModelConfig,
+        secondary_cfg: &ModelConfig,
         bt_cfg: &BacktestConfig,
         primary_weight: f64,
         primary_factory: F1,
@@ -69,9 +71,13 @@ impl ThresholdCalibrationHelper {
             return Err(format!("Invalid ensemble primary_weight: {}", primary_weight));
         }
 
-        let cv_config = Self::build_purged_cv_config(primary_cfg, bt_cfg);
-        let min_klines = match cv_config.timeframe {
+        let cv_config_a = Self::build_purged_cv_config(primary_cfg, bt_cfg);
+        let cv_config_b = Self::build_purged_cv_config(secondary_cfg, bt_cfg);
+        let min_klines = match cv_config_a.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
             Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS + 20,
             _ => 50,
         };
         if train_klines.len() < min_klines {
@@ -82,13 +88,14 @@ impl ThresholdCalibrationHelper {
         }
 
         println!(
-            "\n🔬 [OOF-ENS] Ejecutando Purged K-Fold Cross-Validation dual ({} folds, horizonte={}, embargo={}, w={:.2})...",
-            cv_config.n_splits, cv_config.horizon, cv_config.embargo_bars, primary_weight
+            "\n🔬 [OOF-ENS] Ejecutando Purged K-Fold Cross-Validation dual ({} folds, h_p={}, h_s={}, embargo={}, w={:.2})...",
+            cv_config_a.n_splits, cv_config_a.horizon, cv_config_b.horizon, cv_config_a.embargo_bars, primary_weight
         );
 
-        let cv_runner = PurgedCvRunner::new(cv_config);
-        let cv_a = cv_runner.run_cv(train_klines, &primary_factory)?;
-        let cv_b = cv_runner.run_cv(train_klines, &secondary_factory)?;
+        let cv_runner_a = PurgedCvRunner::new(cv_config_a);
+        let cv_runner_b = PurgedCvRunner::new(cv_config_b);
+        let cv_a = cv_runner_a.run_cv(train_klines, &primary_factory)?;
+        let cv_b = cv_runner_b.run_cv(train_klines, &secondary_factory)?;
 
         if cv_a.predictions.len() != cv_b.predictions.len() {
             return Err(format!(
@@ -106,13 +113,11 @@ impl ThresholdCalibrationHelper {
             .collect();
         let warmup_bars = cv_a.warmup_bars.max(cv_b.warmup_bars);
 
-        let mut calib_bt_cfg = bt_cfg.clone();
-        calib_bt_cfg.hedge_mode = false;
         let (opt_long, opt_short, oof_score) = OofCalibrator::calibrate_asymmetric_with_warmup(
             &oof_blend,
             train_klines,
-            calib_bt_cfg.fitness_metric,
-            &calib_bt_cfg,
+            bt_cfg.fitness_metric,
+            bt_cfg,
             warmup_bars,
         );
 

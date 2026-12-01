@@ -1,8 +1,10 @@
 use crate::backtest::{BacktestConfig, BacktestEngine, BacktestResult, EquityPoint};
 use crate::backtest::metrics_calculator::MetricsCalculator;
 use crate::backtest::strategy::Strategy;
-use crate::features::SplitDataset;
-use crate::types::Kline;
+use crate::features::{
+    D1FeatureMatrix, H1FeatureMatrix, H4FeatureMatrix, M15FeatureMatrix, SplitDataset,
+};
+use crate::types::{Kline, Timeframe};
 
 /// Resultado estructurado de un Backtest Completo Purged (Causal e Institucional)
 #[derive(Debug, Clone)]
@@ -39,9 +41,22 @@ impl FullBacktestRunner {
             return Err("El conjunto de velas históricas está vacío".to_string());
         }
 
-        // 1. Fase In-Sample
+        let tf_warmup = match config.timeframe {
+            Some(Timeframe::D1) => D1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H4) => H4FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::H1) => H1FeatureMatrix::WARMUP_BARS,
+            Some(Timeframe::M15) => M15FeatureMatrix::WARMUP_BARS,
+            Some(_) => 60,
+            None => 0,
+        };
+        let is_warmup_bars = if split.train_klines.len() >= tf_warmup + 2 {
+            tf_warmup
+        } else {
+            0
+        };
+
         let engine_is = BacktestEngine::new(config.clone());
-        let is_result = engine_is.run(strategy, &split.train_klines)?;
+        let is_result = engine_is.run_with_warmup(strategy, &split.train_klines, is_warmup_bars)?;
 
         let is_final_capital = is_result.metrics.final_capital;
 
@@ -58,6 +73,17 @@ impl FullBacktestRunner {
             let mut combined_equity = Vec::with_capacity(full_klines.len());
             let mut peak_equity = config.initial_capital;
 
+            for (idx, candle) in full_klines.iter().enumerate().take(is_warmup_bars) {
+                combined_equity.push(EquityPoint::new(
+                    candle.timestamp,
+                    idx,
+                    config.initial_capital,
+                    config.initial_capital,
+                    0.0,
+                    0.0,
+                ));
+            }
+
             for pt in &is_result.equity_curve {
                 if pt.equity > peak_equity {
                     peak_equity = pt.equity;
@@ -66,7 +92,7 @@ impl FullBacktestRunner {
                 let dd_pct = if peak_equity > 0.0 { (dd_nom / peak_equity) * 100.0 } else { 0.0 };
                 combined_equity.push(EquityPoint::new(
                     pt.timestamp,
-                    pt.candle_idx,
+                    is_warmup_bars + pt.candle_idx,
                     pt.balance,
                     pt.equity,
                     dd_nom,
@@ -87,7 +113,12 @@ impl FullBacktestRunner {
                 ));
             }
 
-            let combined_trades = is_result.trades.clone();
+            let mut combined_trades = Vec::with_capacity(is_result.trades.len());
+            for mut trade in is_result.trades.clone() {
+                trade.entry_candle_idx += is_warmup_bars;
+                trade.exit_candle_idx += is_warmup_bars;
+                combined_trades.push(trade);
+            }
             let combined_metrics = MetricsCalculator::calculate(
                 config.initial_capital,
                 &combined_trades,
@@ -123,7 +154,12 @@ impl FullBacktestRunner {
 
         // 3. Consolidación de Operaciones sin solapamiento
         // C-09: Reindexar monótonamente entry_candle_idx y exit_candle_idx de OOS sumando el offset global
-        let mut combined_trades = is_result.trades.clone();
+        let mut combined_trades = Vec::with_capacity(is_result.trades.len() + oos_result.trades.len());
+        for mut trade in is_result.trades.clone() {
+            trade.entry_candle_idx += is_warmup_bars;
+            trade.exit_candle_idx += is_warmup_bars;
+            combined_trades.push(trade);
+        }
         let oos_offset = split.test_start;
         for mut trade in oos_result.trades.clone() {
             trade.entry_candle_idx += oos_offset;
@@ -135,7 +171,18 @@ impl FullBacktestRunner {
         let mut combined_equity = Vec::with_capacity(full_klines.len());
         let mut peak_equity = config.initial_capital;
 
-        // Puntos In-Sample (0..train_end)
+        for (idx, candle) in full_klines.iter().enumerate().take(is_warmup_bars) {
+            combined_equity.push(EquityPoint::new(
+                candle.timestamp,
+                idx,
+                config.initial_capital,
+                config.initial_capital,
+                0.0,
+                0.0,
+            ));
+        }
+
+        // Puntos In-Sample (is_warmup_bars..train_end)
         for pt in &is_result.equity_curve {
             if pt.equity > peak_equity {
                 peak_equity = pt.equity;
@@ -144,7 +191,7 @@ impl FullBacktestRunner {
             let dd_pct = if peak_equity > 0.0 { (dd_nom / peak_equity) * 100.0 } else { 0.0 };
             combined_equity.push(EquityPoint::new(
                 pt.timestamp,
-                pt.candle_idx,
+                is_warmup_bars + pt.candle_idx,
                 pt.balance,
                 pt.equity,
                 dd_nom,
@@ -597,6 +644,55 @@ mod tests {
             assert_eq!(pt.balance, 0.0);
             assert_eq!(pt.equity, 0.0);
             assert_eq!(pt.drawdown_pct, 100.0);
+        }
+    }
+
+    #[test]
+    fn test_d1_is_warmup_excludes_flat_warmup_bars_from_is_metrics() {
+        let klines: Vec<Kline> = (0..300)
+            .map(|i| Kline {
+                timestamp: (i as i64 + 1) * 86_400_000,
+                open: 100.0 + i as f64 * 0.1,
+                high: 101.0 + i as f64 * 0.1,
+                low: 99.0 + i as f64 * 0.1,
+                close: 100.0 + i as f64 * 0.1,
+                volume: 50.0,
+            })
+            .collect();
+
+        let split = crate::features::TrainTestSplit::split_chronological_with_warmup(
+            &klines,
+            0.70,
+            5,
+            D1FeatureMatrix::WARMUP_BARS,
+        )
+        .unwrap();
+        let config = BacktestConfig {
+            timeframe: Some(Timeframe::D1),
+            initial_capital: 10_000.0,
+            commission_rate: 0.0,
+            position_sizing: crate::types::PositionSizing::PercentOfEquity(0.20),
+            leverage: 1.0,
+            ..Default::default()
+        };
+
+        let mut strat = MultiTradeStepStrategy;
+        let full_res = FullBacktestRunner::run_purged_full_backtest(
+            &mut strat,
+            &split,
+            &klines,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(
+            full_res.is_result.equity_curve.len(),
+            split.train_klines.len() - D1FeatureMatrix::WARMUP_BARS
+        );
+        assert_eq!(full_res.combined_result.equity_curve.len(), klines.len());
+        for trade in &full_res.combined_result.trades {
+            let eq_pt = &full_res.combined_result.equity_curve[trade.entry_candle_idx];
+            assert_eq!(eq_pt.timestamp, trade.entry_timestamp);
         }
     }
 }

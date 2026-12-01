@@ -39,86 +39,86 @@ pub fn render_comparison_table(wf: &WalkForwardResult) -> String {
         <tbody>
             <tr>
                 <td><strong>🎯 Métrica Fitness Activa: {fitness_name}</strong></td>
-                <td class="num purple"><strong>{is_fitness_score:.4}</strong></td>
-                <td class="num blue"><strong>{oos_fitness_score:.4}</strong></td>
-                <td class="num">-</td>
+                <td class="num purple" data-stat="tbl_fit_is"><strong>{is_fitness_score:.4}</strong></td>
+                <td class="num blue" data-stat="tbl_fit_oos"><strong>{oos_fitness_score:.4}</strong></td>
+                <td class="num" data-stat="tbl_fit_deg">-</td>
             </tr>
             <tr>
                 <td><strong>Beneficio Neto Total %</strong></td>
-                <td class="num {is_ret_color}"><strong>{is_ret:+0.2}%</strong></td>
-                <td class="num {oos_ret_color}"><strong>{oos_ret:+0.2}%</strong></td>
-                <td class="num purple"><strong>{robustness:.2}x</strong></td>
+                <td class="num {is_ret_color}" data-stat="tbl_ret_is"><strong>{is_ret:+0.2}%</strong></td>
+                <td class="num {oos_ret_color}" data-stat="tbl_ret_oos"><strong>{oos_ret:+0.2}%</strong></td>
+                <td class="num purple" data-stat="tbl_ret_rob"><strong>{robustness:.2}x</strong></td>
             </tr>
             <tr>
                 <td><strong>Score Compuesto [0.5*R² + 0.5*(Cap/MaxDD)]</strong></td>
-                <td class="num purple"><strong>{is_composite:.4}</strong></td>
-                <td class="num blue"><strong>{oos_composite:.4}</strong></td>
+                <td class="num purple" data-stat="tbl_comp_is"><strong>{is_composite:.4}</strong></td>
+                <td class="num blue" data-stat="tbl_comp_oos"><strong>{oos_composite:.4}</strong></td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Ratio Capital / MaxDD Nominal</td>
-                <td class="num">{is_cap_maxdd:.3}</td>
-                <td class="num">{oos_cap_maxdd:.3}</td>
+                <td class="num" data-stat="tbl_capdd_is">{is_cap_maxdd:.3}</td>
+                <td class="num" data-stat="tbl_capdd_oos">{oos_cap_maxdd:.3}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Capital Final ($)</td>
-                <td class="num">${is_final_cap:.2}</td>
-                <td class="num">${oos_final_cap:.2}</td>
+                <td class="num" data-stat="tbl_fincap_is">${is_final_cap:.2}</td>
+                <td class="num" data-stat="tbl_fincap_oos">${oos_final_cap:.2}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Sharpe Ratio (Anualizado)</td>
-                <td class="num">{is_sharpe:.3}</td>
-                <td class="num">{oos_sharpe:.3}</td>
-                <td class="num">{sharpe_ratio_deg:.2}x</td>
+                <td class="num" data-stat="tbl_sharpe_is">{is_sharpe:.3}</td>
+                <td class="num" data-stat="tbl_sharpe_oos">{oos_sharpe:.3}</td>
+                <td class="num" data-stat="tbl_sharpe_deg">{sharpe_ratio_deg:.2}x</td>
             </tr>
             <tr>
                 <td>Sortino Ratio (Anualizado)</td>
-                <td class="num">{is_sortino:.3}</td>
-                <td class="num">{oos_sortino:.3}</td>
+                <td class="num" data-stat="tbl_sortino_is">{is_sortino:.3}</td>
+                <td class="num" data-stat="tbl_sortino_oos">{oos_sortino:.3}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Drawdown Máximo %</td>
-                <td class="num red">{is_dd:.2}%</td>
-                <td class="num red">{oos_dd:.2}%</td>
-                <td class="num">{dd_ratio_deg:.2}x</td>
+                <td class="num red" data-stat="tbl_dd_is">{is_dd:.2}%</td>
+                <td class="num red" data-stat="tbl_dd_oos">{oos_dd:.2}%</td>
+                <td class="num" data-stat="tbl_dd_deg">{dd_ratio_deg:.2}x</td>
             </tr>
             <tr>
                 <td>Profit Factor</td>
-                <td class="num">{is_pf:.3}</td>
-                <td class="num">{oos_pf:.3}</td>
+                <td class="num" data-stat="tbl_pf_is">{is_pf:.3}</td>
+                <td class="num" data-stat="tbl_pf_oos">{oos_pf:.3}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Win Rate %</td>
-                <td class="num">{is_wr:.2}%</td>
-                <td class="num">{oos_wr:.2}%</td>
+                <td class="num" data-stat="tbl_wr_is">{is_wr:.2}%</td>
+                <td class="num" data-stat="tbl_wr_oos">{oos_wr:.2}%</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Payoff Ratio (Win / Loss)</td>
-                <td class="num">{is_payoff:.3}</td>
-                <td class="num">{oos_payoff:.3}</td>
+                <td class="num" data-stat="tbl_payoff_is">{is_payoff:.3}</td>
+                <td class="num" data-stat="tbl_payoff_oos">{oos_payoff:.3}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Coeficiente R² de Linealidad</td>
-                <td class="num">{is_r2:.4}</td>
-                <td class="num">{oos_r2:.4}</td>
+                <td class="num" data-stat="tbl_r2_is">{is_r2:.4}</td>
+                <td class="num" data-stat="tbl_r2_oos">{oos_r2:.4}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Total de Operaciones</td>
-                <td class="num">{is_trades}</td>
-                <td class="num">{oos_trades}</td>
+                <td class="num" data-stat="tbl_trades_is">{is_trades}</td>
+                <td class="num" data-stat="tbl_trades_oos">{oos_trades}</td>
                 <td class="num">-</td>
             </tr>
             <tr>
                 <td>Total Comisiones Pagadas</td>
-                <td class="num">${is_commissions:.2}</td>
-                <td class="num">${oos_commissions:.2}</td>
+                <td class="num" data-stat="tbl_comm_is">${is_commissions:.2}</td>
+                <td class="num" data-stat="tbl_comm_oos">${oos_commissions:.2}</td>
                 <td class="num">-</td>
             </tr>
         </tbody>

@@ -68,13 +68,15 @@ impl EvolveReport {
         let passed_count = evaluated.iter().filter(|c| c.passes_gate).count();
         let oos_count = evaluated.iter().filter(|c| c.oos_res.is_some()).count();
         let skipped_oos_count = evaluated.len().saturating_sub(oos_count);
+        let min_trades = if tf == Timeframe::D1 { 45 } else { 120 };
         println!(
             "\n==================== EVOLVE-GBT [{}] REPORT ====================",
             tf.as_db_str()
         );
         println!(
-            "Total Evaluated: {} | Passed Gate (IS>=120, IS_PnL>0, IS_Cap>0): {} | OOS Evaluated: {} | OOS Skipped (IS_Cap<=0): {}",
+            "Total Evaluated: {} | Passed Gate (IS>={}, IS_PnL>0, IS_Cap>0): {} | OOS Evaluated: {} | OOS Skipped (IS_Cap<=0): {}",
             evaluated.len(),
+            min_trades,
             passed_count,
             oos_count,
             skipped_oos_count

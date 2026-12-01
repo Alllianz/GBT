@@ -39,11 +39,12 @@ impl TreeBoostMrIndicators {
         }
     }
 
-    pub fn rsi_14(history: &[Kline], current_idx: usize) -> Option<f64> {
-        if current_idx < 14 || current_idx >= history.len() {
+    pub fn rsi(history: &[Kline], current_idx: usize, window: usize) -> Option<f64> {
+        if window == 0 || current_idx < window || current_idx >= history.len() {
             return None;
         }
-        let start = current_idx.saturating_sub(84);
+        let lookback = window.saturating_mul(6);
+        let start = current_idx.saturating_sub(lookback);
         let slice = &history[start..=current_idx];
         let mut closes = Vec::with_capacity(slice.len());
         for k in slice {
@@ -52,11 +53,15 @@ impl TreeBoostMrIndicators {
             }
             closes.push(k.close);
         }
-        TechnicalIndicators::rsi(&closes, 14)
+        TechnicalIndicators::rsi(&closes, window)
             .last()
             .copied()
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0))
+    }
+
+    pub fn rsi_14(history: &[Kline], current_idx: usize) -> Option<f64> {
+        Self::rsi(history, current_idx, 14)
     }
 
     pub fn kaufman_er(history: &[Kline], current_idx: usize, window: usize) -> Option<f64> {
@@ -158,5 +163,26 @@ mod tests {
         assert!(TreeBoostMrIndicators::kaufman_er(&ka, 10, 20).is_none());
         assert!(TreeBoostMrIndicators::kaufman_er(&ka, 24, 1).is_none());
         assert!(TreeBoostMrIndicators::kaufman_er(&ka, 25, 20).is_none());
+    }
+
+    #[test]
+    fn test_rsi_custom_window_causality_and_delegation() {
+        let mut closes: Vec<f64> = (0..100).map(|i| 100.0 + (i as f64) * 0.2).collect();
+        closes[99] = 135.0;
+        let ka = make_klines(&closes);
+        let mut closes_future = closes.clone();
+        closes_future.extend_from_slice(&[20.0, 250.0, 15.0]);
+        let kb = make_klines(&closes_future);
+
+        assert_eq!(
+            TreeBoostMrIndicators::rsi(&ka, 99, 14),
+            TreeBoostMrIndicators::rsi_14(&ka, 99)
+        );
+        let r56_a = TreeBoostMrIndicators::rsi(&ka, 99, 56).unwrap();
+        let r56_b = TreeBoostMrIndicators::rsi(&kb, 99, 56).unwrap();
+        assert!((r56_a - r56_b).abs() < 1e-12);
+        assert!((0.0..=100.0).contains(&r56_a));
+        assert!(TreeBoostMrIndicators::rsi(&ka, 55, 56).is_none());
+        assert!(TreeBoostMrIndicators::rsi(&ka, 99, 0).is_none());
     }
 }
