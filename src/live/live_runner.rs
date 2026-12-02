@@ -10,44 +10,99 @@ use super::live_config_db::LiveConfigDb;
 use super::order_executor::OrderExecutor;
 use super::signal_bridge::SignalBridge;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveNetworkFilter {
+    All,
+    VstOnly,
+    MainnetOnly,
+    Paper,
+}
+
 pub struct LiveRunner;
 
 impl LiveRunner {
     const SYMBOL_DB: &'static str = "BTCUSDT";
 
+    fn filter_from_flags(force_vst: bool, force_paper: bool) -> LiveNetworkFilter {
+        if force_paper {
+            LiveNetworkFilter::Paper
+        } else if force_vst {
+            LiveNetworkFilter::VstOnly
+        } else {
+            LiveNetworkFilter::All
+        }
+    }
+
+    #[cfg(test)]
     fn resolve_all_accounts(
         conn: &Connection,
         force_vst: bool,
         force_paper: bool,
     ) -> Result<Vec<BingxAccountConfig>, String> {
-        if force_paper {
+        Self::resolve_all_accounts_with_filter(conn, Self::filter_from_flags(force_vst, force_paper))
+    }
+
+    fn resolve_all_accounts_with_filter(
+        conn: &Connection,
+        filter: LiveNetworkFilter,
+    ) -> Result<Vec<BingxAccountConfig>, String> {
+        if filter == LiveNetworkFilter::Paper {
             return Ok(Vec::new());
         }
         let mut all_accounts = LiveConfigDb::list_accounts(conn)
             .map_err(|e| format!("Account list error: {}", e))?;
-        if force_vst {
-            for acct in &mut all_accounts {
-                acct.is_vst = true;
+        match filter {
+            LiveNetworkFilter::All => {}
+            LiveNetworkFilter::VstOnly => {
+                all_accounts.retain(|acct| acct.is_vst);
             }
+            LiveNetworkFilter::MainnetOnly => {
+                all_accounts.retain(|acct| acct.enabled && !acct.is_vst);
+                if all_accounts.is_empty() {
+                    return Err(
+                        "MainnetOnly requires at least one enabled Mainnet account (!is_vst) in live_accounts"
+                            .to_string(),
+                    );
+                }
+            }
+            LiveNetworkFilter::Paper => unreachable!(),
         }
         Ok(all_accounts)
     }
 
+    #[cfg(test)]
     fn resolve_accounts_for_tf(
         conn: &Connection,
         tf: Timeframe,
         force_vst: bool,
         force_paper: bool,
     ) -> Result<Vec<BingxAccountConfig>, String> {
-        if force_paper {
+        Self::resolve_accounts_for_tf_with_filter(
+            conn,
+            tf,
+            Self::filter_from_flags(force_vst, force_paper),
+        )
+    }
+
+    fn resolve_accounts_for_tf_with_filter(
+        conn: &Connection,
+        tf: Timeframe,
+        filter: LiveNetworkFilter,
+    ) -> Result<Vec<BingxAccountConfig>, String> {
+        if filter == LiveNetworkFilter::Paper {
             return Ok(Vec::new());
         }
         let mut accounts = LiveConfigDb::list_accounts_for_tf(conn, tf.as_db_str())
             .map_err(|e| format!("list_accounts_for_tf error: {}", e))?;
-        if force_vst {
-            for acct in &mut accounts {
-                acct.is_vst = true;
+        match filter {
+            LiveNetworkFilter::All => {}
+            LiveNetworkFilter::VstOnly => {
+                accounts.retain(|acct| acct.is_vst);
             }
+            LiveNetworkFilter::MainnetOnly => {
+                accounts.retain(|acct| acct.enabled && !acct.is_vst);
+            }
+            LiveNetworkFilter::Paper => unreachable!(),
         }
         Ok(accounts)
     }
@@ -71,6 +126,7 @@ impl LiveRunner {
         }
     }
 
+    #[cfg(test)]
     fn evaluate_account_bridge_at(
         bridges: &mut HashMap<(Timeframe, i64), SignalBridge>,
         acc_id: i64,
@@ -86,8 +142,63 @@ impl LiveRunner {
         bridge.evaluate_closed_candle_at(klines, has_long, has_short, now_ms)
     }
 
+    fn evaluate_account_bridge_pending_at(
+        bridges: &mut HashMap<(Timeframe, i64), SignalBridge>,
+        acc_id: i64,
+        tf: Timeframe,
+        klines: &[Kline],
+        has_long: bool,
+        has_short: bool,
+        now_ms: i64,
+    ) -> Result<Option<(i64, HedgeSignal, f64)>, String> {
+        let Some(bridge) = bridges.get_mut(&(tf, acc_id)) else {
+            return Ok(None);
+        };
+        bridge.evaluate_closed_candle_pending_at(klines, has_long, has_short, now_ms)
+    }
+
+    fn commit_account_bridge(
+        bridges: &mut HashMap<(Timeframe, i64), SignalBridge>,
+        acc_id: i64,
+        tf: Timeframe,
+        open_time: i64,
+    ) {
+        if let Some(bridge) = bridges.get_mut(&(tf, acc_id)) {
+            bridge.commit_evaluated(open_time);
+        }
+    }
+
+    fn should_commit_execution_result(res: &Result<Vec<String>, String>) -> bool {
+        match res {
+            Ok(_) => true,
+            Err(e) => super::client_order_id::is_duplicate_order_response(0, e),
+        }
+    }
+
+    pub fn parse_live_timeframes(tf_str: &str) -> Result<Vec<Timeframe>, String> {
+        match tf_str.trim().to_uppercase().as_str() {
+            "1D" => Ok(vec![Timeframe::D1]),
+            "4H" => Ok(vec![Timeframe::H4]),
+            "1H" => Ok(vec![Timeframe::H1]),
+            "15M" => Ok(vec![Timeframe::M15]),
+            "ALL" => Ok(vec![Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15]),
+            _ => Err(format!(
+                "Timeframe inválido para live: {} (usa 1D, 4H, 1H, 15M o ALL)",
+                tf_str
+            )),
+        }
+    }
+
+    pub fn stagger_ms(server_id: u32) -> i64 {
+        ((server_id.saturating_sub(1) as i64).saturating_mul(1500)).min(30_000)
+    }
+
+    fn eval_offset_ms(server_id: u32) -> i64 {
+        1500_i64.saturating_add(Self::stagger_ms(server_id))
+    }
+
     pub fn run_blocking(db_path: &str, timeframes: impl AsRef<[Timeframe]>) -> Result<(), String> {
-        Self::run_blocking_with_mode(db_path, timeframes, false, false)
+        Self::run_blocking_with_filter(db_path, timeframes, LiveNetworkFilter::All, 1)
     }
 
     pub fn run_blocking_with_mode(
@@ -96,22 +207,46 @@ impl LiveRunner {
         force_vst: bool,
         force_paper: bool,
     ) -> Result<(), String> {
+        Self::run_blocking_with_options(db_path, timeframes, force_vst, force_paper, 1)
+    }
+
+    pub fn run_blocking_with_options(
+        db_path: &str,
+        timeframes: impl AsRef<[Timeframe]>,
+        force_vst: bool,
+        force_paper: bool,
+        server_id: u32,
+    ) -> Result<(), String> {
+        Self::run_blocking_with_filter(
+            db_path,
+            timeframes,
+            Self::filter_from_flags(force_vst, force_paper),
+            server_id,
+        )
+    }
+
+    pub fn run_blocking_with_filter(
+        db_path: &str,
+        timeframes: impl AsRef<[Timeframe]>,
+        filter: LiveNetworkFilter,
+        server_id: u32,
+    ) -> Result<(), String> {
         let tfs = timeframes.as_ref().to_vec();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             tokio::task::block_in_place(|| {
-                handle.block_on(Self::run_async_with_mode(db_path, tfs, force_vst, force_paper))
+                handle.block_on(Self::run_async_with_filter(db_path, tfs, filter, server_id))
             })
         } else {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("Failed to build tokio runtime: {}", e))?;
-            rt.block_on(Self::run_async_with_mode(db_path, tfs, force_vst, force_paper))
+            rt.block_on(Self::run_async_with_filter(db_path, tfs, filter, server_id))
         }
     }
 
     pub async fn run_async(db_path: &str, timeframes: impl AsRef<[Timeframe]>) -> Result<(), String> {
-        Self::run_async_with_mode(db_path, timeframes, false, false).await
+        Self::run_async_with_filter(db_path, timeframes, LiveNetworkFilter::All, 1).await
     }
 
     pub async fn run_async_with_mode(
@@ -120,15 +255,59 @@ impl LiveRunner {
         force_vst: bool,
         force_paper: bool,
     ) -> Result<(), String> {
+        Self::run_async_with_options(db_path, timeframes, force_vst, force_paper, 1).await
+    }
+
+    pub async fn run_async_with_options(
+        db_path: &str,
+        timeframes: impl AsRef<[Timeframe]>,
+        force_vst: bool,
+        force_paper: bool,
+        server_id: u32,
+    ) -> Result<(), String> {
+        Self::run_async_with_filter(
+            db_path,
+            timeframes,
+            Self::filter_from_flags(force_vst, force_paper),
+            server_id,
+        )
+        .await
+    }
+
+    pub async fn run_async_with_filter(
+        db_path: &str,
+        timeframes: impl AsRef<[Timeframe]>,
+        filter: LiveNetworkFilter,
+        server_id: u32,
+    ) -> Result<(), String> {
         let timeframes = timeframes.as_ref().to_vec();
         if timeframes.is_empty() {
             return Err("LiveRunner requires at least one timeframe".to_string());
         }
+        let stagger_ms = Self::stagger_ms(server_id);
+        let eval_offset_ms = Self::eval_offset_ms(server_id);
 
         let mut conn = DbConnection::open(&DbConfig::new(db_path))
             .map_err(|e| format!("DB open error: {}", e))?;
         LiveConfigDb::init_schema(&conn)
             .map_err(|e| format!("LiveConfigDb init error: {}", e))?;
+
+        let all_accounts = Self::resolve_all_accounts_with_filter(&conn, filter)?;
+        if filter == LiveNetworkFilter::MainnetOnly {
+            let mut has_any_tf_account = false;
+            for &tf in &timeframes {
+                if !Self::resolve_accounts_for_tf_with_filter(&conn, tf, filter)?.is_empty() {
+                    has_any_tf_account = true;
+                    break;
+                }
+            }
+            if !has_any_tf_account {
+                return Err(format!(
+                    "MainnetOnly requires at least one enabled Mainnet account matching timeframe(s): {:?}",
+                    timeframes.iter().map(|tf| tf.as_db_str()).collect::<Vec<_>>()
+                ));
+            }
+        }
 
         let mut bridges: HashMap<(Timeframe, i64), SignalBridge> = HashMap::new();
         let mut warmups: HashMap<Timeframe, usize> = HashMap::new();
@@ -142,17 +321,17 @@ impl LiveRunner {
             .map_err(|e| format!("Downloader init error: {}", e))?;
         let executor = OrderExecutor::new()?;
 
-        let all_accounts = Self::resolve_all_accounts(&conn, force_vst, force_paper)?;
         let enabled_count = all_accounts.iter().filter(|a| a.enabled).count();
-        let mode_label = if force_paper {
-            "PAPER (forced)"
-        } else if force_vst {
-            "VST (forced)"
-        } else {
-            "DB-CONFIG"
+        let mode_label = match filter {
+            LiveNetworkFilter::Paper => "PAPER (forced)",
+            LiveNetworkFilter::VstOnly => "VST (forced)",
+            LiveNetworkFilter::MainnetOnly => "MAINNET (only)",
+            LiveNetworkFilter::All => "DB-CONFIG",
         };
         println!(
-            "[LIVE] Started | Mode: {} | TFs: {:?} | Enabled accounts: {} (Paper $10,000 fallback if 0 for TF)",
+            "[LIVE] Started | ServerID: {} (+{}ms) | Mode: {} | TFs: {:?} | Enabled accounts: {} (Paper $10,000 fallback if 0 for TF)",
+            server_id,
+            stagger_ms,
             mode_label,
             timeframes
                 .iter()
@@ -164,7 +343,25 @@ impl LiveRunner {
         for &tf in &timeframes {
             match downloader.sync_timeframe(&mut conn, tf, None).await {
                 Ok(n) => println!("[SYNC] [{}] Initial sync inserted {} klines", tf, n),
-                Err(e) => eprintln!("[SYNC WARN] [{}] Initial sync error: {}", tf, e),
+                Err(e) => {
+                    eprintln!("[SYNC WARN] [{}] Initial sync error: {}", tf, e);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+
+        let enabled_accounts: Vec<BingxAccountConfig> =
+            all_accounts.iter().filter(|a| a.enabled).cloned().collect();
+        if !enabled_accounts.is_empty() {
+            match executor
+                .reconcile_from_exchange(&enabled_accounts, &timeframes)
+                .await
+            {
+                Ok(()) => println!(
+                    "[RECONCILE] Startup exchange state reconciled for {} account(s)",
+                    enabled_accounts.len()
+                ),
+                Err(e) => eprintln!("[RECONCILE WARN] Startup reconcile error: {}", e),
             }
         }
 
@@ -189,6 +386,8 @@ impl LiveRunner {
                 if should_sync {
                     if let Err(e) = downloader.sync_timeframe(&mut conn, tf, None).await {
                         eprintln!("[SYNC WARN] [{}] sync error: {}", tf, e);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
                     }
                 }
 
@@ -203,17 +402,21 @@ impl LiveRunner {
 
                 let eval_now_ms = Utc::now().timestamp_millis();
                 let close_time = updated_latest.saturating_add(tf_ms).saturating_sub(1);
-                if close_time > eval_now_ms.saturating_sub(1500) {
+                if close_time > eval_now_ms.saturating_sub(eval_offset_ms) {
                     continue;
                 }
 
-                let accounts = match Self::resolve_accounts_for_tf(&conn, tf, force_vst, force_paper) {
+                let accounts = match Self::resolve_accounts_for_tf_with_filter(&conn, tf, filter) {
                     Ok(a) => a,
                     Err(e) => {
                         eprintln!("[DB WARN] [{}] {}", tf, e);
                         continue;
                     }
                 };
+
+                if accounts.is_empty() && filter == LiveNetworkFilter::MainnetOnly {
+                    continue;
+                }
 
                 if !Self::needs_tf_evaluation(&bridges, tf, &accounts, updated_latest) {
                     continue;
@@ -287,16 +490,19 @@ impl LiveRunner {
                             continue;
                         }
 
-                        let (has_long, has_short) = match executor.fetch_open_legs(acc).await {
+                        let (ex_long, ex_short) = match executor.fetch_open_legs(acc).await {
                             Ok(legs) => legs,
                             Err(e) => {
                                 eprintln!("[BINGX WARN] [{}] {} fetch_open_legs: {}", tf, acc.name, e);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
                                 continue;
                             }
                         };
+                        let (has_long, has_short) =
+                            executor.has_tf_legs_open(acc.id, tf.as_db_str(), ex_long, ex_short);
 
                         let eval_ts = Utc::now().timestamp_millis();
-                        match Self::evaluate_account_bridge_at(
+                        match Self::evaluate_account_bridge_pending_at(
                             &mut bridges,
                             acc.id,
                             tf,
@@ -310,16 +516,31 @@ impl LiveRunner {
                                     "[SIGNAL] [{}] {} open_ms={} close={:.2} L={:?} S={:?}",
                                     tf, acc.name, candle_open_ms, close_price, signal.long, signal.short
                                 );
-                                match executor
+                                let exec_res = executor
                                     .execute_for_account(acc, tf, candle_open_ms, &signal, close_price)
-                                    .await
-                                {
+                                    .await;
+                                if Self::should_commit_execution_result(&exec_res) {
+                                    Self::commit_account_bridge(
+                                        &mut bridges,
+                                        acc.id,
+                                        tf,
+                                        candle_open_ms,
+                                    );
+                                }
+                                match exec_res {
                                     Ok(logs) => {
                                         for line in logs {
                                             println!("{}", line);
                                         }
                                     }
-                                    Err(e) => eprintln!("[BINGX ERR] {} [{}] {}", acc.name, tf, e),
+                                    Err(e) => {
+                                        eprintln!("[BINGX ERR] {} [{}] {}", acc.name, tf, e);
+                                        if !super::client_order_id::is_duplicate_order_response(
+                                            0, &e,
+                                        ) {
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                        }
+                                    }
                                 }
                             }
                             Ok(None) => {}
@@ -410,7 +631,95 @@ mod tests {
     }
 
     #[test]
-    fn test_force_vst_overrides_is_vst_false_to_true() {
+    fn test_server_id_stagger_delay_and_eval_offset() {
+        assert_eq!(LiveRunner::stagger_ms(0), 0);
+        assert_eq!(LiveRunner::stagger_ms(1), 0);
+        assert_eq!(LiveRunner::stagger_ms(2), 1500);
+        assert_eq!(LiveRunner::stagger_ms(3), 3000);
+        assert_eq!(LiveRunner::stagger_ms(21), 30_000);
+        assert_eq!(LiveRunner::stagger_ms(50), 30_000);
+        assert_eq!(LiveRunner::stagger_ms(100), 30_000);
+        assert_eq!(LiveRunner::eval_offset_ms(1), 1500);
+        assert_eq!(LiveRunner::eval_offset_ms(2), 3000);
+        assert_eq!(LiveRunner::eval_offset_ms(50), 31_500);
+    }
+
+    #[test]
+    fn test_network_filter_mainnet_only_and_vst_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        let (id1, id2) = seed_test_accounts(&conn);
+        let disabled_mainnet = BingxAccountConfig {
+            id: 0,
+            name: "PROD_DISABLED".to_string(),
+            timeframe: "4H".to_string(),
+            api_key: "k3".to_string(),
+            api_secret: "s3".to_string(),
+            is_vst: false,
+            enabled: false,
+            capital_pct: 50.0,
+            leverage: 10,
+        };
+        let _ = LiveConfigDb::upsert_account(&conn, &disabled_mainnet).unwrap();
+
+        let mainnet_all =
+            LiveRunner::resolve_all_accounts_with_filter(&conn, LiveNetworkFilter::MainnetOnly)
+                .unwrap();
+        assert_eq!(mainnet_all.len(), 1);
+        assert_eq!(mainnet_all[0].id, id1);
+        assert!(!mainnet_all[0].is_vst);
+        assert!(mainnet_all[0].enabled);
+
+        let mainnet_tf = LiveRunner::resolve_accounts_for_tf_with_filter(
+            &conn,
+            Timeframe::H4,
+            LiveNetworkFilter::MainnetOnly,
+        )
+        .unwrap();
+        assert_eq!(mainnet_tf.len(), 1);
+        assert_eq!(mainnet_tf[0].id, id1);
+        assert!(!mainnet_tf[0].is_vst);
+
+        let vst_only_tf = LiveRunner::resolve_accounts_for_tf_with_filter(
+            &conn,
+            Timeframe::H4,
+            LiveNetworkFilter::VstOnly,
+        )
+        .unwrap();
+        assert_eq!(vst_only_tf.len(), 1);
+        assert_eq!(vst_only_tf[0].id, id2);
+        assert!(vst_only_tf.iter().all(|a| a.is_vst));
+
+        let vst_only_all =
+            LiveRunner::resolve_all_accounts_with_filter(&conn, LiveNetworkFilter::VstOnly)
+                .unwrap();
+        assert_eq!(vst_only_all.len(), 1);
+        assert_eq!(vst_only_all[0].id, id2);
+        assert!(vst_only_all.iter().all(|a| a.is_vst));
+
+        let conn_no_mainnet = Connection::open_in_memory().unwrap();
+        LiveConfigDb::init_schema(&conn_no_mainnet).unwrap();
+        let vst_acc = BingxAccountConfig {
+            id: 0,
+            name: "ONLY_VST".to_string(),
+            timeframe: "ALL".to_string(),
+            api_key: "kv".to_string(),
+            api_secret: "sv".to_string(),
+            is_vst: true,
+            enabled: true,
+            capital_pct: 50.0,
+            leverage: 10,
+        };
+        LiveConfigDb::upsert_account(&conn_no_mainnet, &vst_acc).unwrap();
+        let err = LiveRunner::resolve_all_accounts_with_filter(
+            &conn_no_mainnet,
+            LiveNetworkFilter::MainnetOnly,
+        )
+        .unwrap_err();
+        assert!(err.contains("MainnetOnly"));
+    }
+
+    #[test]
+    fn test_force_vst_excludes_mainnet_accounts() {
         let conn = Connection::open_in_memory().unwrap();
         let (id1, id2) = seed_test_accounts(&conn);
 
@@ -420,11 +729,13 @@ mod tests {
         assert!(raw_tf.iter().find(|a| a.id == id2).unwrap().is_vst);
 
         let forced_tf = LiveRunner::resolve_accounts_for_tf(&conn, Timeframe::H4, true, false).unwrap();
-        assert_eq!(forced_tf.len(), 2);
+        assert_eq!(forced_tf.len(), 1);
+        assert_eq!(forced_tf[0].id, id2);
         assert!(forced_tf.iter().all(|a| a.is_vst));
 
         let forced_all = LiveRunner::resolve_all_accounts(&conn, true, false).unwrap();
-        assert_eq!(forced_all.len(), 2);
+        assert_eq!(forced_all.len(), 1);
+        assert_eq!(forced_all[0].id, id2);
         assert!(forced_all.iter().all(|a| a.is_vst));
     }
 
@@ -447,7 +758,7 @@ mod tests {
     fn test_multi_account_open_leg_tracking_is_per_account() {
         let conn = Connection::open_in_memory().unwrap();
         let (id1, id2) = seed_test_accounts(&conn);
-        let accounts = LiveRunner::resolve_accounts_for_tf(&conn, Timeframe::H4, true, false).unwrap();
+        let accounts = LiveRunner::resolve_accounts_for_tf(&conn, Timeframe::H4, false, false).unwrap();
         assert_eq!(accounts.len(), 2);
 
         let tf = Timeframe::H4;
@@ -504,5 +815,81 @@ mod tests {
                 .unwrap();
         assert!(matches!(out3_acc1.1.long, HedgeLegAction::OpenOrKeep { .. }));
         assert!(matches!(out3_acc2.1.long, HedgeLegAction::Close));
+    }
+
+    #[test]
+    fn test_parse_live_timeframes_all_and_single() {
+        let all = LiveRunner::parse_live_timeframes("ALL").unwrap();
+        assert_eq!(all, vec![Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15]);
+        let all_lower = LiveRunner::parse_live_timeframes(" all ").unwrap();
+        assert_eq!(all_lower, vec![Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15]);
+        assert_eq!(LiveRunner::parse_live_timeframes("1D").unwrap(), vec![Timeframe::D1]);
+        assert_eq!(LiveRunner::parse_live_timeframes("4H").unwrap(), vec![Timeframe::H4]);
+        assert_eq!(LiveRunner::parse_live_timeframes("1H").unwrap(), vec![Timeframe::H1]);
+        assert_eq!(LiveRunner::parse_live_timeframes("15M").unwrap(), vec![Timeframe::M15]);
+        assert!(LiveRunner::parse_live_timeframes("5M").is_err());
+    }
+
+    #[test]
+    fn test_deferred_last_evaluated_ts_retry_and_commit() {
+        let tf = Timeframe::H4;
+        let step = tf.duration_millis();
+        let klines = make_h4_klines(460, 1_700_000_000_000);
+        let k1 = &klines[..450];
+        let ts1 = k1.last().unwrap().timestamp;
+        let close1 = ts1 + step - 1;
+        let acc = BingxAccountConfig {
+            id: 11,
+            name: "RETRY_TEST".to_string(),
+            timeframe: "4H".to_string(),
+            api_key: "k".to_string(),
+            api_secret: "s".to_string(),
+            is_vst: true,
+            enabled: true,
+            capital_pct: 50.0,
+            leverage: 10,
+        };
+        let accounts = vec![acc.clone()];
+        let mut bridges: HashMap<(Timeframe, i64), SignalBridge> = HashMap::new();
+        bridges.insert((tf, acc.id), build_bullish_h4_bridge());
+
+        let sig1 = LiveRunner::evaluate_account_bridge_pending_at(
+            &mut bridges,
+            acc.id,
+            tf,
+            k1,
+            false,
+            false,
+            close1 + 2_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sig1.0, ts1);
+
+        let transient_err: Result<Vec<String>, String> = Err("network timeout".to_string());
+        assert!(!LiveRunner::should_commit_execution_result(&transient_err));
+        assert!(LiveRunner::needs_tf_evaluation(&bridges, tf, &accounts, ts1));
+        assert!(OrderExecutor::within_execution_window(ts1, tf, close1 + 10_000));
+
+        let sig_retry = LiveRunner::evaluate_account_bridge_pending_at(
+            &mut bridges,
+            acc.id,
+            tf,
+            k1,
+            false,
+            false,
+            close1 + 10_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sig_retry.0, ts1);
+
+        let dup_err: Result<Vec<String>, String> =
+            Err("BingX order error (code 100414): Order clientOrderId already exists".to_string());
+        assert!(LiveRunner::should_commit_execution_result(&dup_err));
+        assert!(LiveRunner::should_commit_execution_result(&Ok(vec![])));
+
+        LiveRunner::commit_account_bridge(&mut bridges, acc.id, tf, sig_retry.0);
+        assert!(!LiveRunner::needs_tf_evaluation(&bridges, tf, &accounts, ts1));
     }
 }

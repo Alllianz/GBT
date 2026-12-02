@@ -8,6 +8,7 @@ use sha2::Sha256;
 use super::bingx_types::{
     BingxAccountConfig, BingxAccountInfo, BingxOpenOrder, BingxPosition, OrderPlacementResult,
 };
+pub use super::bingx_types::BingxOrderRecord;
 use super::client_order_id::is_duplicate_order_response;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -213,6 +214,15 @@ impl BingxClient {
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         })
         .unwrap_or_default()
+    }
+
+    fn parse_i64(val: Option<&Value>) -> i64 {
+        val.and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|n| n as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0)
     }
 
     fn parse_contract_precision(json: &Value, normalized_symbol: &str) -> Option<(usize, usize)> {
@@ -731,6 +741,57 @@ impl BingxClient {
         Ok(res)
     }
 
+    pub async fn open_market_order_with_tf(
+        &self,
+        cfg: &BingxAccountConfig,
+        symbol: &str,
+        side: &str,
+        position_side: &str,
+        quantity: f64,
+        client_order_id: &str,
+        stop_loss: Option<f64>,
+        take_profit: Option<f64>,
+        tf_label: Option<&str>,
+        candle_ts_ms: i64,
+    ) -> Result<OrderPlacementResult, String> {
+        let tf_clean = tf_label.map(|t| t.trim()).filter(|t| !t.is_empty());
+        let (inline_sl, inline_tp) = if tf_clean.is_some() {
+            (None, None)
+        } else {
+            (stop_loss, take_profit)
+        };
+        let (res, _raw) = self
+            .open_market_order_with_raw(
+                cfg,
+                symbol,
+                side,
+                position_side,
+                quantity,
+                client_order_id,
+                inline_sl,
+                inline_tp,
+            )
+            .await?;
+        if let Some(tf) = tf_clean {
+            if matches!(res, OrderPlacementResult::Placed { .. })
+                && (stop_loss.is_some() || take_profit.is_some())
+            {
+                self.replace_sl_tp_orders(
+                    cfg,
+                    symbol,
+                    position_side,
+                    quantity,
+                    stop_loss,
+                    take_profit,
+                    tf,
+                    candle_ts_ms,
+                )
+                .await?;
+            }
+        }
+        Ok(res)
+    }
+
     pub async fn open_market_order_with_raw(
         &self,
         cfg: &BingxAccountConfig,
@@ -947,16 +1008,131 @@ impl BingxClient {
         Ok(orders)
     }
 
-    async fn get_open_orders(
+    pub fn parse_recent_orders_json(
+        json: &Value,
+        default_symbol: &str,
+    ) -> Result<Vec<BingxOrderRecord>, String> {
+        let code = json
+            .get("code")
+            .and_then(|c| c.as_i64())
+            .ok_or_else(|| "Missing BingX response code in allOrders".to_string())?;
+
+        if code != 0 {
+            let msg = json.get("msg").and_then(|m| m.as_str()).unwrap_or("Unknown error");
+            return Err(format!("BingX allOrders error (code {}): {}", code, msg));
+        }
+
+        let Some(items) = json
+            .get("data")
+            .and_then(|d| d.get("orders").or(Some(d)))
+            .and_then(|v| v.as_array())
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut records = Vec::with_capacity(items.len());
+        for ord in items {
+            let order_id = Self::parse_order_id(
+                ord.get("orderId").or_else(|| ord.get("orderID")),
+            );
+            if order_id.is_empty() {
+                continue;
+            }
+            let client_order_id = ord
+                .get("clientOrderId")
+                .or_else(|| ord.get("clientOrderID"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ord_symbol = ord
+                .get("symbol")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_symbol.to_string());
+            let position_side = ord
+                .get("positionSide")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let side = ord
+                .get("side")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let status = ord
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let executed_qty = Self::parse_f64(
+                ord.get("executedQty").or_else(|| ord.get("cumQty")),
+            );
+            let avg_price = Self::parse_f64(ord.get("avgPrice"));
+            let update_time = Self::parse_i64(
+                ord.get("updateTime").or_else(|| ord.get("time")),
+            );
+            records.push(BingxOrderRecord {
+                order_id,
+                client_order_id,
+                symbol: ord_symbol,
+                position_side,
+                side,
+                status,
+                executed_qty,
+                avg_price,
+                update_time,
+            });
+        }
+        Ok(records)
+    }
+
+    pub async fn fetch_recent_orders(
         &self,
         cfg: &BingxAccountConfig,
         symbol: &str,
-    ) -> Result<Vec<(String, String, String, String)>, String> {
-        let orders = self.fetch_open_orders(cfg, Some(symbol)).await?;
-        Ok(orders
-            .into_iter()
-            .map(|o| (o.order_id, o.position_side, o.order_type, o.client_order_id))
-            .collect())
+        limit: usize,
+    ) -> Result<Vec<BingxOrderRecord>, String> {
+        let base_url = Self::base_url(cfg.is_vst);
+        let normalized_symbol = Self::normalize_symbol(symbol);
+        let clamped_limit = limit.clamp(1, 1000);
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let mut params = BTreeMap::new();
+        params.insert("limit", clamped_limit.to_string());
+        params.insert("symbol", normalized_symbol.clone());
+        let (raw_query, encoded_query) = Self::build_signed_queries(&mut params, timestamp);
+        let signature = Self::sign(&cfg.api_secret, &raw_query)?;
+        let url = format!(
+            "{}/openApi/swap/v2/trade/allOrders?{}&signature={}",
+            base_url, encoded_query, signature
+        );
+
+        let res = self
+            .client
+            .get(&url)
+            .header("X-BX-APIKEY", &cfg.api_key)
+            .send()
+            .await
+            .map_err(|e| format!("BingX HTTP connection error: {}", e))?;
+
+        let status = res.status();
+        let text = res
+            .text()
+            .await
+            .map_err(|e| format!("BingX response read error: {}", e))?;
+
+        if !status.is_success() {
+            return Err(format!("BingX HTTP error ({}): {}", status, text));
+        }
+
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid BingX JSON response: {} | body: {}", e, text))?;
+
+        Self::parse_recent_orders_json(&json, &normalized_symbol)
     }
 
     pub async fn cancel_all_open_orders(
@@ -1120,6 +1296,173 @@ impl BingxClient {
         }
     }
 
+    pub fn sl_tp_tf_prefix(tf_label: &str) -> Option<String> {
+        let tf_clean: String = tf_label
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if tf_clean.is_empty() {
+            None
+        } else {
+            Some(format!("gbt-{}-", tf_clean.to_ascii_lowercase()))
+        }
+    }
+
+    pub fn should_cancel_sl_tp_order(
+        ord_pos_side: &str,
+        ord_type: &str,
+        ord_cid: &str,
+        target_pos_side: &str,
+        tf_prefix_lower: Option<&str>,
+    ) -> bool {
+        if !ord_pos_side.eq_ignore_ascii_case(target_pos_side) {
+            return false;
+        }
+        let is_sl_tp = matches!(
+            ord_type,
+            "STOP_MARKET" | "STOP" | "TAKE_PROFIT_MARKET" | "TAKE_PROFIT"
+        );
+        if !is_sl_tp {
+            return false;
+        }
+        let Some(prefix) = tf_prefix_lower else {
+            return false;
+        };
+        ord_cid.to_ascii_lowercase().starts_with(prefix)
+    }
+
+    fn encode_base36(mut value: u64) -> String {
+        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        if value == 0 {
+            return "0".to_string();
+        }
+        let mut buf = Vec::new();
+        while value > 0 {
+            buf.push(DIGITS[(value % 36) as usize]);
+            value /= 36;
+        }
+        buf.reverse();
+        String::from_utf8(buf).unwrap_or_else(|_| "0".to_string())
+    }
+
+    fn sl_tp_price_tag(stop_price: f64) -> String {
+        if !stop_price.is_finite() || stop_price <= 0.0 {
+            return "0".to_string();
+        }
+        let scaled = if stop_price >= 100.0 {
+            (stop_price * 10.0).round() as u64
+        } else {
+            (stop_price * 10_000.0).round() as u64
+        };
+        Self::encode_base36(scaled)
+    }
+
+    pub fn build_sl_tp_client_order_id(
+        tf_label: &str,
+        candle_ts_ms: i64,
+        kind: &str,
+        position_side: &str,
+        acc_id: i64,
+        stop_price: f64,
+    ) -> String {
+        let tf_clean: String = tf_label
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let tf_part = if tf_clean.is_empty() {
+            "gen"
+        } else {
+            tf_clean.as_str()
+        };
+        let side_tag = if position_side.eq_ignore_ascii_case("LONG") {
+            "l"
+        } else {
+            "s"
+        };
+        let ts_tag = Self::encode_base36(candle_ts_ms.max(0) as u64);
+        let price_tag = Self::sl_tp_price_tag(stop_price);
+        format!(
+            "gbt-{}-{}-{}-{}-{}-{}",
+            tf_part, ts_tag, kind, side_tag, price_tag, acc_id
+        )
+        .chars()
+        .take(40)
+        .collect()
+    }
+
+    fn partition_tf_sl_tp_orders<'a>(
+        open_orders: &'a [BingxOpenOrder],
+        target_pos_side: &str,
+        tf_prefix_lower: &str,
+    ) -> (Vec<&'a BingxOpenOrder>, Vec<&'a BingxOpenOrder>) {
+        let mut sl_orders = Vec::new();
+        let mut tp_orders = Vec::new();
+        for ord in open_orders {
+            if !ord.position_side.eq_ignore_ascii_case(target_pos_side) {
+                continue;
+            }
+            if !ord
+                .client_order_id
+                .to_ascii_lowercase()
+                .starts_with(tf_prefix_lower)
+            {
+                continue;
+            }
+            match ord.order_type.to_ascii_uppercase().as_str() {
+                "STOP_MARKET" | "STOP" => sl_orders.push(ord),
+                "TAKE_PROFIT_MARKET" | "TAKE_PROFIT" => tp_orders.push(ord),
+                _ => {}
+            }
+        }
+        (sl_orders, tp_orders)
+    }
+
+    fn leg_stop_price_matches(ord: &BingxOpenOrder, target_price: f64) -> bool {
+        ord.stop_price.is_finite()
+            && ord.stop_price > 0.0
+            && (ord.stop_price - target_price).abs() <= 0.1 + 1e-8
+    }
+
+    pub fn sl_tp_leg_matches(
+        leg_orders: &[&BingxOpenOrder],
+        tf_prefix_lower: &str,
+        req_leg: Option<(f64, &str)>,
+    ) -> bool {
+        match req_leg {
+            Some((target_price, leg_cid)) => {
+                leg_orders.len() == 1
+                    && leg_orders.iter().all(|o| {
+                        let cid_lower = o.client_order_id.to_ascii_lowercase();
+                        (o.client_order_id == leg_cid || cid_lower.starts_with(tf_prefix_lower))
+                            && Self::leg_stop_price_matches(o, target_price)
+                    })
+            }
+            None => leg_orders.is_empty(),
+        }
+    }
+
+    pub fn sl_tp_orders_already_match(
+        open_orders: &[BingxOpenOrder],
+        target_pos_side: &str,
+        tf_prefix_lower: Option<&str>,
+        req_sl: Option<(f64, &str)>,
+        req_tp: Option<(f64, &str)>,
+    ) -> bool {
+        if req_sl.is_none() && req_tp.is_none() {
+            return false;
+        }
+        let Some(prefix) = tf_prefix_lower else {
+            return false;
+        };
+        let (sl_orders, tp_orders) =
+            Self::partition_tf_sl_tp_orders(open_orders, target_pos_side, prefix);
+        Self::sl_tp_leg_matches(&sl_orders, prefix, req_sl)
+            && Self::sl_tp_leg_matches(&tp_orders, prefix, req_tp)
+    }
+
     pub async fn replace_sl_tp_orders(
         &self,
         cfg: &BingxAccountConfig,
@@ -1128,40 +1471,76 @@ impl BingxClient {
         quantity: f64,
         stop_loss: Option<f64>,
         take_profit: Option<f64>,
-        tf_tag: Option<&str>,
+        tf_label: &str,
+        candle_ts_ms: i64,
     ) -> Result<(), String> {
         let normalized_symbol = Self::normalize_symbol(symbol);
         let pos_side_upper = position_side.trim().to_uppercase();
-        let tf_clean = tf_tag.map(|t| {
-            t.trim()
-                .to_uppercase()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-        });
-        let tf_prefix = tf_clean
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("GBT-{}-", t));
+        let tf_prefix_lower = Self::sl_tp_tf_prefix(tf_label);
 
-        let open_orders = self.get_open_orders(cfg, &normalized_symbol).await?;
-        for (order_id, ord_pos_side, ord_type, ord_cid) in open_orders {
-            if ord_pos_side != pos_side_upper {
-                continue;
+        let req_sl = stop_loss.filter(|p| p.is_finite() && *p > 0.0);
+        let req_tp = take_profit.filter(|p| p.is_finite() && *p > 0.0);
+        let sl_cid = req_sl.map(|sl| {
+            Self::build_sl_tp_client_order_id(
+                tf_label,
+                candle_ts_ms,
+                "sl",
+                &pos_side_upper,
+                cfg.id,
+                sl,
+            )
+        });
+        let tp_cid = req_tp.map(|tp| {
+            Self::build_sl_tp_client_order_id(
+                tf_label,
+                candle_ts_ms,
+                "tp",
+                &pos_side_upper,
+                cfg.id,
+                tp,
+            )
+        });
+
+        let open_orders = self.fetch_open_orders(cfg, Some(&normalized_symbol)).await?;
+        let (sl_orders, tp_orders) = match tf_prefix_lower.as_deref() {
+            Some(prefix) => Self::partition_tf_sl_tp_orders(&open_orders, &pos_side_upper, prefix),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let sl_matches = match tf_prefix_lower.as_deref() {
+            Some(prefix) => {
+                Self::sl_tp_leg_matches(&sl_orders, prefix, req_sl.zip(sl_cid.as_deref()))
             }
-            let is_sl_tp = matches!(
-                ord_type.as_str(),
-                "STOP_MARKET" | "STOP" | "TAKE_PROFIT_MARKET" | "TAKE_PROFIT"
-            );
-            if !is_sl_tp {
-                continue;
+            None => false,
+        };
+        let tp_matches = match tf_prefix_lower.as_deref() {
+            Some(prefix) => {
+                Self::sl_tp_leg_matches(&tp_orders, prefix, req_tp.zip(tp_cid.as_deref()))
             }
-            if let Some(ref prefix) = tf_prefix {
-                if ord_cid.starts_with("GBT-") && !ord_cid.starts_with(prefix) {
-                    continue;
-                }
+            None => false,
+        };
+
+        if sl_matches && tp_matches {
+            return Ok(());
+        }
+
+        if !sl_matches {
+            for ord in &sl_orders {
+                self.cancel_order(cfg, &normalized_symbol, &ord.order_id)
+                    .await?;
             }
-            self.cancel_order(cfg, &normalized_symbol, &order_id).await?;
+        }
+        if !tp_matches {
+            for ord in &tp_orders {
+                self.cancel_order(cfg, &normalized_symbol, &ord.order_id)
+                    .await?;
+            }
+        }
+
+        let need_place_sl = !sl_matches && req_sl.is_some();
+        let need_place_tp = !tp_matches && req_tp.is_some();
+        if !need_place_sl && !need_place_tp {
+            return Ok(());
         }
 
         let (qty_prec, price_prec) = self
@@ -1178,49 +1557,39 @@ impl BingxClient {
         } else {
             "BUY"
         };
-        let ts_ms = chrono::Utc::now().timestamp_millis();
-        let side_tag = if pos_side_upper == "LONG" { "L" } else { "S" };
-        let tf_part = tf_clean
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .unwrap_or("GEN");
 
-        if let Some(sl) = stop_loss.filter(|p| p.is_finite() && *p > 0.0) {
-            let stop_price_str = Self::format_tp_sl_price_with_precision(sl, price_prec);
-            let cid: String = format!("GBT-{}-{}-SL{}-{}", tf_part, ts_ms, side_tag, cfg.id)
-                .chars()
-                .take(40)
-                .collect();
-            self.place_trigger_order(
-                cfg,
-                &normalized_symbol,
-                close_side,
-                &pos_side_upper,
-                "STOP_MARKET",
-                &qty_str,
-                &stop_price_str,
-                &cid,
-            )
-            .await?;
+        if need_place_sl {
+            if let (Some(sl), Some(cid)) = (req_sl, sl_cid.as_deref()) {
+                let stop_price_str = Self::format_tp_sl_price_with_precision(sl, price_prec);
+                self.place_trigger_order(
+                    cfg,
+                    &normalized_symbol,
+                    close_side,
+                    &pos_side_upper,
+                    "STOP_MARKET",
+                    &qty_str,
+                    &stop_price_str,
+                    cid,
+                )
+                .await?;
+            }
         }
 
-        if let Some(tp) = take_profit.filter(|p| p.is_finite() && *p > 0.0) {
-            let tp_price_str = Self::format_tp_sl_price_with_precision(tp, price_prec);
-            let cid: String = format!("GBT-{}-{}-TP{}-{}", tf_part, ts_ms, side_tag, cfg.id)
-                .chars()
-                .take(40)
-                .collect();
-            self.place_trigger_order(
-                cfg,
-                &normalized_symbol,
-                close_side,
-                &pos_side_upper,
-                "TAKE_PROFIT_MARKET",
-                &qty_str,
-                &tp_price_str,
-                &cid,
-            )
-            .await?;
+        if need_place_tp {
+            if let (Some(tp), Some(cid)) = (req_tp, tp_cid.as_deref()) {
+                let tp_price_str = Self::format_tp_sl_price_with_precision(tp, price_prec);
+                self.place_trigger_order(
+                    cfg,
+                    &normalized_symbol,
+                    close_side,
+                    &pos_side_upper,
+                    "TAKE_PROFIT_MARKET",
+                    &qty_str,
+                    &tp_price_str,
+                    cid,
+                )
+                .await?;
+            }
         }
 
         Ok(())
@@ -1356,5 +1725,269 @@ mod tests {
         mac_enc.update(sent_query.as_bytes());
         let encoded_sig = hex::encode(mac_enc.finalize().into_bytes());
         assert_ne!(sent_sig, encoded_sig);
+    }
+
+    #[test]
+    fn test_parse_recent_orders_json() {
+        let payload = serde_json::json!({
+            "code": 0,
+            "data": {
+                "orders": [
+                    {
+                        "orderId": 123456789,
+                        "clientOrderId": "GBT-4H-1700000000-OL-1",
+                        "symbol": "BTC-USDT",
+                        "positionSide": "LONG",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "executedQty": "0.1500",
+                        "avgPrice": "95000.5",
+                        "updateTime": 1700000005000_i64
+                    },
+                    {
+                        "orderId": "987654321",
+                        "clientOrderID": "gbt-15m-1700000900-sl-s-1",
+                        "positionSide": "SHORT",
+                        "side": "BUY",
+                        "status": "CANCELED",
+                        "executedQty": "0",
+                        "avgPrice": "0",
+                        "time": "1700000905000"
+                    }
+                ]
+            }
+        });
+        let records = BingxClient::parse_recent_orders_json(&payload, "BTC-USDT").unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].order_id, "123456789");
+        assert_eq!(records[0].client_order_id, "GBT-4H-1700000000-OL-1");
+        assert_eq!(records[0].position_side, "LONG");
+        assert_eq!(records[0].side, "BUY");
+        assert_eq!(records[0].status, "FILLED");
+        assert!((records[0].executed_qty - 0.15).abs() < 1e-9);
+        assert!((records[0].avg_price - 95000.5).abs() < 1e-9);
+        assert_eq!(records[0].update_time, 1700000005000);
+        assert_eq!(records[1].order_id, "987654321");
+        assert_eq!(records[1].client_order_id, "gbt-15m-1700000900-sl-s-1");
+        assert_eq!(records[1].status, "CANCELED");
+        assert_eq!(records[1].update_time, 1700000905000);
+    }
+
+    #[test]
+    fn test_isolated_sl_tp_prefix_and_deterministic_cid() {
+        let prefix_4h = BingxClient::sl_tp_tf_prefix("4H");
+        assert_eq!(prefix_4h.as_deref(), Some("gbt-4h-"));
+        assert!(BingxClient::should_cancel_sl_tp_order(
+            "LONG",
+            "STOP_MARKET",
+            "GBT-4H-1700000000-sl-l-1",
+            "LONG",
+            prefix_4h.as_deref()
+        ));
+        assert!(BingxClient::should_cancel_sl_tp_order(
+            "LONG",
+            "TAKE_PROFIT_MARKET",
+            "gbt-4h-1700000000-tp-l-1",
+            "LONG",
+            prefix_4h.as_deref()
+        ));
+        assert!(!BingxClient::should_cancel_sl_tp_order(
+            "LONG",
+            "STOP_MARKET",
+            "GBT-1D-1700000000-sl-l-1",
+            "LONG",
+            prefix_4h.as_deref()
+        ));
+        assert!(!BingxClient::should_cancel_sl_tp_order(
+            "LONG",
+            "STOP_MARKET",
+            "",
+            "LONG",
+            prefix_4h.as_deref()
+        ));
+        assert!(!BingxClient::should_cancel_sl_tp_order(
+            "SHORT",
+            "STOP_MARKET",
+            "gbt-4h-1700000000-sl-s-1",
+            "LONG",
+            prefix_4h.as_deref()
+        ));
+
+        let cid_sl = BingxClient::build_sl_tp_client_order_id(
+            "15M",
+            1_771_765_200_000,
+            "sl",
+            "LONG",
+            1234567890,
+            95_000.0,
+        );
+        let cid_sl_trailed = BingxClient::build_sl_tp_client_order_id(
+            "15M",
+            1_771_765_200_000,
+            "sl",
+            "LONG",
+            1234567890,
+            95_500.0,
+        );
+        let cid_tp = BingxClient::build_sl_tp_client_order_id(
+            "15M",
+            1_771_765_200_000,
+            "tp",
+            "SHORT",
+            1234567890,
+            105_000.0,
+        );
+        assert!(cid_sl.starts_with("gbt-15m-"));
+        assert!(cid_tp.starts_with("gbt-15m-"));
+        assert!(cid_sl.len() <= 40);
+        assert!(cid_sl_trailed.len() <= 40);
+        assert!(cid_tp.len() <= 40);
+        assert_ne!(cid_sl, cid_tp);
+        assert_ne!(cid_sl, cid_sl_trailed);
+    }
+
+    #[test]
+    fn test_replace_sl_tp_orders_skip_if_matching_cid_or_price() {
+        let prefix_4h = BingxClient::sl_tp_tf_prefix("4H");
+        let sl_cid = BingxClient::build_sl_tp_client_order_id(
+            "4H",
+            1_700_000_000_000,
+            "sl",
+            "LONG",
+            1,
+            95_000.0,
+        );
+        let tp_cid = BingxClient::build_sl_tp_client_order_id(
+            "4H",
+            1_700_000_000_000,
+            "tp",
+            "LONG",
+            1,
+            105_000.0,
+        );
+        let open_orders = vec![
+            BingxOpenOrder {
+                order_id: "1".to_string(),
+                symbol: "BTC-USDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "STOP_MARKET".to_string(),
+                orig_qty: 0.1,
+                price: 0.0,
+                stop_price: 95_000.0,
+                status: "NEW".to_string(),
+                client_order_id: sl_cid.clone(),
+            },
+            BingxOpenOrder {
+                order_id: "2".to_string(),
+                symbol: "BTC-USDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "TAKE_PROFIT_MARKET".to_string(),
+                orig_qty: 0.1,
+                price: 0.0,
+                stop_price: 105_000.0,
+                status: "NEW".to_string(),
+                client_order_id: tp_cid.clone(),
+            },
+            BingxOpenOrder {
+                order_id: "3".to_string(),
+                symbol: "BTC-USDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "STOP_MARKET".to_string(),
+                orig_qty: 0.2,
+                price: 0.0,
+                stop_price: 90_000.0,
+                status: "NEW".to_string(),
+                client_order_id: "gbt-1d-1699900000000-sl-l-1".to_string(),
+            },
+        ];
+
+        assert!(BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "LONG",
+            prefix_4h.as_deref(),
+            Some((95_000.0, &sl_cid)),
+            Some((105_000.0, &tp_cid)),
+        ));
+
+        let next_sl_cid = BingxClient::build_sl_tp_client_order_id(
+            "4H",
+            1_700_014_400_000,
+            "sl",
+            "LONG",
+            1,
+            95_000.08,
+        );
+        let next_tp_cid = BingxClient::build_sl_tp_client_order_id(
+            "4H",
+            1_700_014_400_000,
+            "tp",
+            "LONG",
+            1,
+            105_000.1,
+        );
+        assert!(BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "LONG",
+            prefix_4h.as_deref(),
+            Some((95_000.08, &next_sl_cid)),
+            Some((105_000.1, &next_tp_cid)),
+        ));
+
+        let trailed_sl_cid = BingxClient::build_sl_tp_client_order_id(
+            "4H",
+            1_700_014_400_000,
+            "sl",
+            "LONG",
+            1,
+            95_000.2,
+        );
+        assert!(!BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "LONG",
+            prefix_4h.as_deref(),
+            Some((95_000.2, &trailed_sl_cid)),
+            Some((105_000.0, &next_tp_cid)),
+        ));
+
+        assert!(!BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "LONG",
+            prefix_4h.as_deref(),
+            Some((96_000.0, &sl_cid)),
+            Some((105_000.0, &tp_cid)),
+        ));
+
+        let prefix_str = prefix_4h.as_deref().unwrap();
+        let (sl_legs, tp_legs) =
+            BingxClient::partition_tf_sl_tp_orders(&open_orders, "LONG", prefix_str);
+        assert!(!BingxClient::sl_tp_leg_matches(
+            &sl_legs,
+            prefix_str,
+            Some((96_000.0, &trailed_sl_cid)),
+        ));
+        assert!(BingxClient::sl_tp_leg_matches(
+            &tp_legs,
+            prefix_str,
+            Some((105_000.0, &next_tp_cid)),
+        ));
+
+        assert!(!BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "LONG",
+            prefix_4h.as_deref(),
+            None,
+            None,
+        ));
+
+        assert!(!BingxClient::sl_tp_orders_already_match(
+            &open_orders,
+            "SHORT",
+            prefix_4h.as_deref(),
+            Some((95_000.0, &sl_cid)),
+            Some((105_000.0, &tp_cid)),
+        ));
     }
 }

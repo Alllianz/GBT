@@ -13,14 +13,18 @@ pub struct SignalBridge {
     prev_has_long: bool,
     prev_has_short: bool,
     history: Vec<Kline>,
+    pending_eval: Option<(i64, HedgeSignal, f64, bool, bool)>,
 }
 
 impl SignalBridge {
     pub fn new(tf: Timeframe) -> Result<Self, String> {
-        let (model, meta) = TreeBoostPersistence::load(tf)?;
-        let strategy = TreeBoostStrategy::new(model)
+        let (model, secondary, meta) = TreeBoostPersistence::load_with_ensemble(tf)?;
+        let mut strategy = TreeBoostStrategy::new(model)
             .with_timeframe(Some(tf))
             .with_hedge_config(meta.hedge_config);
+        if let Some(sec_model) = secondary {
+            strategy = strategy.with_secondary_model(sec_model, meta.primary_weight);
+        }
         Ok(Self {
             timeframe: tf,
             strategy,
@@ -29,6 +33,7 @@ impl SignalBridge {
             prev_has_long: false,
             prev_has_short: false,
             history: Vec::new(),
+            pending_eval: None,
         })
     }
 
@@ -45,6 +50,7 @@ impl SignalBridge {
             prev_has_long: false,
             prev_has_short: false,
             history: Vec::new(),
+            pending_eval: None,
         }
     }
 
@@ -88,6 +94,38 @@ impl SignalBridge {
         has_short: bool,
         now_ms: i64,
     ) -> Result<Option<(i64, HedgeSignal, f64)>, String> {
+        self.evaluate_closed_candle_inner(klines, has_long, has_short, now_ms, true)
+    }
+
+    pub fn evaluate_closed_candle_pending_at(
+        &mut self,
+        klines: &[Kline],
+        has_long: bool,
+        has_short: bool,
+        now_ms: i64,
+    ) -> Result<Option<(i64, HedgeSignal, f64)>, String> {
+        self.evaluate_closed_candle_inner(klines, has_long, has_short, now_ms, false)
+    }
+
+    pub fn commit_evaluated(&mut self, open_time: i64) {
+        if let Some((pending_ts, _, _, has_long, has_short)) = &self.pending_eval {
+            if *pending_ts == open_time {
+                self.last_evaluated_ts = open_time;
+                self.prev_has_long = *has_long;
+                self.prev_has_short = *has_short;
+                self.pending_eval = None;
+            }
+        }
+    }
+
+    fn evaluate_closed_candle_inner(
+        &mut self,
+        klines: &[Kline],
+        has_long: bool,
+        has_short: bool,
+        now_ms: i64,
+        commit: bool,
+    ) -> Result<Option<(i64, HedgeSignal, f64)>, String> {
         let Some(last) = klines.last() else {
             return Ok(None);
         };
@@ -98,9 +136,45 @@ impl SignalBridge {
             return Ok(None);
         }
 
-        let is_continuous = self.last_evaluated_ts > 0
+        if let Some((
+            pending_ts,
+            ref pending_sig,
+            pending_close,
+            ref mut pending_long,
+            ref mut pending_short,
+        )) = self.pending_eval
+        {
+            if pending_ts == open_time {
+                *pending_long = has_long;
+                *pending_short = has_short;
+                let sig = pending_sig.clone();
+                if commit {
+                    self.commit_evaluated(open_time);
+                }
+                return Ok(Some((pending_ts, sig, pending_close)));
+            }
+        }
+
+        let prev_ts = self
+            .pending_eval
+            .as_ref()
+            .map(|p| p.0)
+            .unwrap_or(self.last_evaluated_ts)
+            .max(self.last_evaluated_ts);
+        let prev_long = self
+            .pending_eval
+            .as_ref()
+            .map(|p| p.3)
+            .unwrap_or(self.prev_has_long);
+        let prev_short = self
+            .pending_eval
+            .as_ref()
+            .map(|p| p.4)
+            .unwrap_or(self.prev_has_short);
+
+        let is_continuous = prev_ts > 0
             && !self.history.is_empty()
-            && klines.first().is_some_and(|k| k.timestamp <= self.last_evaluated_ts);
+            && klines.first().is_some_and(|k| k.timestamp <= prev_ts);
 
         let signal = if !is_continuous {
             let warmup = self.required_warmup_bars();
@@ -123,11 +197,16 @@ impl SignalBridge {
             self.history = slice.to_vec();
             sig
         } else {
-            if !self.strategy.model().is_trained() {
+            if !self.strategy.model().is_trained()
+                || self
+                    .strategy
+                    .secondary_model()
+                    .is_some_and(|s| !s.is_trained())
+            {
                 return Err("Modelo TreeBoost no entrenado".to_string());
             }
             let prev_len = self.history.len();
-            let new_start = klines.partition_point(|k| k.timestamp <= self.last_evaluated_ts);
+            let new_start = klines.partition_point(|k| k.timestamp <= prev_ts);
             if new_start >= klines.len() {
                 return Ok(None);
             }
@@ -135,16 +214,21 @@ impl SignalBridge {
             let last_idx = self.history.len() - 1;
 
             for idx in prev_len..last_idx {
-                self.strategy.sync_open_legs(self.prev_has_long, self.prev_has_short);
+                self.strategy.sync_open_legs(prev_long, prev_short);
                 let _ = self.strategy.evaluate_hedge(&self.history, idx);
             }
             self.strategy.sync_open_legs(has_long, has_short);
             self.strategy.evaluate_hedge(&self.history, last_idx)
         };
 
-        self.last_evaluated_ts = open_time;
-        self.prev_has_long = has_long;
-        self.prev_has_short = has_short;
+        if commit {
+            self.pending_eval = None;
+            self.last_evaluated_ts = open_time;
+            self.prev_has_long = has_long;
+            self.prev_has_short = has_short;
+        } else {
+            self.pending_eval = Some((open_time, signal.clone(), last.close, has_long, has_short));
+        }
 
         Ok(Some((open_time, signal, last.close)))
     }
@@ -416,5 +500,113 @@ mod tests {
             }
         }
         assert!(entered);
+    }
+
+    #[test]
+    fn test_signal_bridge_deferred_commit_allows_retry_without_advancing_ts() {
+        let tf = Timeframe::H4;
+        let step = tf.duration_millis();
+        let klines = make_klines(210, tf, 1_700_000_000_000);
+        let k1 = &klines[..200];
+        let ts1 = k1.last().unwrap().timestamp;
+        let close1 = ts1 + step - 1;
+
+        let mut cfg = ModelConfig::for_timeframe(tf);
+        cfg.set_thresholds(0.0001, -0.0001);
+        let mut model = TreeBoostModel::new(cfg).with_timeframe(Some(tf));
+        let f_dim = H4FeatureMatrix::num_features();
+        let n_rows = 20;
+        let x: Vec<f64> = (0..n_rows * f_dim).map(|i| (i as f64) * 0.01).collect();
+        let y: Vec<f64> = vec![0.02; n_rows];
+        model.train_from_matrix(&x, &y, f_dim).unwrap();
+        let hedge_cfg = TreeBoostHedgeConfig::for_timeframe(Some(tf), false);
+        let strat = TreeBoostStrategy::new(model)
+            .with_timeframe(Some(tf))
+            .with_hedge_config(hedge_cfg);
+        let mut bridge = SignalBridge::from_parts(tf, strat, hedge_cfg);
+
+        let first = bridge
+            .evaluate_closed_candle_pending_at(k1, false, false, close1 + 2_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.0, ts1);
+        assert_eq!(bridge.last_evaluated_ts(), 0);
+
+        let retry = bridge
+            .evaluate_closed_candle_pending_at(k1, false, false, close1 + 10_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.0, ts1);
+        assert_eq!(bridge.last_evaluated_ts(), 0);
+
+        bridge.commit_evaluated(ts1);
+        assert_eq!(bridge.last_evaluated_ts(), ts1);
+        assert!(bridge
+            .evaluate_closed_candle_pending_at(k1, true, false, close1 + 15_000)
+            .unwrap()
+            .is_none());
+
+        let k2 = &klines[..201];
+        let ts2 = k2.last().unwrap().timestamp;
+        let close2 = ts2 + step - 1;
+        let second = bridge
+            .evaluate_closed_candle_pending_at(k2, true, false, close2 + 2_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.0, ts2);
+        assert_eq!(bridge.last_evaluated_ts(), ts1);
+        bridge.commit_evaluated(ts2);
+        assert_eq!(bridge.last_evaluated_ts(), ts2);
+    }
+
+    #[test]
+    fn test_signal_bridge_ensemble_continuous_incremental_and_precompute() {
+        use crate::types::HedgeLegAction;
+
+        let tf = Timeframe::D1;
+        let step = tf.duration_millis();
+        let total = 370;
+        let klines = make_klines(total, tf, 1_700_000_000_000);
+
+        let f_dim = D1FeatureMatrix::num_features();
+        let n_rows = 30;
+        let x: Vec<f64> = (0..n_rows * f_dim).map(|i| (i as f64) * 0.01).collect();
+        let y_pos: Vec<f64> = vec![0.02; n_rows];
+
+        let mut cfg_p = ModelConfig::for_timeframe(tf);
+        cfg_p.set_thresholds(0.0001, -0.0001);
+        let mut primary = TreeBoostModel::new(cfg_p).with_timeframe(Some(tf));
+        primary.train_from_matrix(&x, &y_pos, f_dim).unwrap();
+
+        let mut cfg_s = ModelConfig::for_timeframe(tf);
+        cfg_s.set_thresholds(0.0001, -0.0001);
+        let mut secondary = TreeBoostModel::new(cfg_s).with_timeframe(Some(tf));
+        secondary.train_from_matrix(&x, &y_pos, f_dim).unwrap();
+
+        let mut hedge_cfg = TreeBoostHedgeConfig::for_timeframe(Some(tf), false);
+        hedge_cfg.macro_ema_window = None;
+        hedge_cfg.primary_min_ker = None;
+        let strat = TreeBoostStrategy::new(primary)
+            .with_timeframe(Some(tf))
+            .with_hedge_config(hedge_cfg)
+            .with_secondary_model(secondary, 0.50);
+        let mut bridge = SignalBridge::from_parts(tf, strat, hedge_cfg);
+
+        let k1 = &klines[..360];
+        let close1 = k1.last().unwrap().timestamp + step - 1;
+        let out1 = bridge
+            .evaluate_closed_candle_at(k1, false, false, close1 + 1500)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out1.1.long, HedgeLegAction::OpenOrKeep { .. }));
+
+        let k2 = &klines[..362];
+        let close2 = k2.last().unwrap().timestamp + step - 1;
+        let out2 = bridge
+            .evaluate_closed_candle_at(k2, true, false, close2 + 1500)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(out2.1.long, HedgeLegAction::OpenOrKeep { .. }));
+        assert_eq!(out2.0, k2.last().unwrap().timestamp);
     }
 }

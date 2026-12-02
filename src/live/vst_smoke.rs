@@ -24,11 +24,15 @@ fn enforce_vst_only(accounts: &[BingxAccountConfig]) -> Result<(), String> {
     Ok(())
 }
 
-fn select_enabled_vst_account(accounts: Vec<BingxAccountConfig>) -> Result<BingxAccountConfig, String> {
-    let mut enabled_vst: Vec<BingxAccountConfig> = accounts
+fn filter_enabled_vst_accounts(accounts: Vec<BingxAccountConfig>) -> Vec<BingxAccountConfig> {
+    accounts
         .into_iter()
         .filter(|a| a.enabled && a.is_vst)
-        .collect();
+        .collect()
+}
+
+fn select_enabled_vst_account(accounts: Vec<BingxAccountConfig>) -> Result<BingxAccountConfig, String> {
+    let mut enabled_vst = filter_enabled_vst_accounts(accounts);
     if enabled_vst.is_empty() {
         return Err("No enabled VST account (is_vst=true) found in live_accounts".to_string());
     }
@@ -56,11 +60,9 @@ pub async fn close_all_vst_positions(db_path: &str) -> Result<(), String> {
     LiveConfigDb::init_schema(&conn)
         .map_err(|e| format!("LiveConfigDb init error: {}", e))?;
 
-    let enabled_accounts: Vec<BingxAccountConfig> = LiveConfigDb::list_accounts(&conn)
-        .map_err(|e| format!("Account list error: {}", e))?
-        .into_iter()
-        .filter(|a| a.enabled)
-        .collect();
+    let enabled_accounts = filter_enabled_vst_accounts(
+        LiveConfigDb::list_accounts(&conn).map_err(|e| format!("Account list error: {}", e))?,
+    );
 
     enforce_vst_only(&enabled_accounts)?;
 
@@ -295,6 +297,20 @@ mod tests {
         let picked = select_enabled_vst_account(mixed).expect("vst account");
         assert!(picked.is_vst);
         assert_eq!(picked.id, 3);
+    }
+
+    #[test]
+    fn test_filter_enabled_vst_accounts_ignores_enabled_mainnet() {
+        let mixed = vec![
+            sample_acct(1, "PROD_MAIN", "ALL", false, true),
+            sample_acct(2, "VST_DISABLED", "4H", true, false),
+            sample_acct(3, "VST_ACTIVE", "ALL", true, true),
+        ];
+        let filtered = filter_enabled_vst_accounts(mixed);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 3);
+        assert!(filtered[0].is_vst);
+        assert!(enforce_vst_only(&filtered).is_ok());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use crate::types::{HedgeLegAction, HedgeSignal, Timeframe};
 use super::bingx_client::BingxClient;
-use super::bingx_types::{BingxAccountConfig, OrderPlacementResult};
+use super::bingx_types::{BingxAccountConfig, BingxOrderRecord, OrderPlacementResult};
 use super::client_order_id::ClientOrderIdGenerator;
 
 pub struct OrderExecutor {
@@ -67,14 +67,23 @@ impl OrderExecutor {
     }
 
     pub fn within_execution_window(candle_open_ms: i64, tf: Timeframe, now_ms: i64) -> bool {
-        let deadline = candle_open_ms
-            .saturating_add(tf.duration_millis())
-            .saturating_add(Self::EXEC_WINDOW_MS);
-        now_ms <= deadline
+        let candle_close_ms = candle_open_ms.saturating_add(tf.duration_millis());
+        let deadline = candle_close_ms.saturating_add(Self::EXEC_WINDOW_MS);
+        now_ms >= candle_close_ms && now_ms <= deadline
+    }
+
+    pub fn tf_leg_key_label(account_id: i64, tf_label: &str) -> String {
+        let tf_clean: String = tf_label
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        format!("{}:{}", account_id, tf_clean)
     }
 
     pub fn tf_leg_key(account_id: i64, tf: Timeframe) -> String {
-        format!("{}:{}", account_id, tf.as_db_str())
+        Self::tf_leg_key_label(account_id, tf.as_db_str())
     }
 
     pub fn tracked_tf_legs(&self, account_id: i64, tf: Timeframe) -> (f64, f64) {
@@ -83,6 +92,213 @@ impl OrderExecutor {
             Self::get_tf_qty(&self.tf_long_qty, &key),
             Self::get_tf_qty(&self.tf_short_qty, &key),
         )
+    }
+
+    pub fn has_tf_legs_open(
+        &self,
+        acc_id: i64,
+        tf_label: &str,
+        ex_long: bool,
+        ex_short: bool,
+    ) -> (bool, bool) {
+        let key = Self::tf_leg_key_label(acc_id, tf_label);
+        let long_qty = Self::get_tf_qty(&self.tf_long_qty, &key);
+        let short_qty = Self::get_tf_qty(&self.tf_short_qty, &key);
+        (long_qty > 0.0 && ex_long, short_qty > 0.0 && ex_short)
+    }
+
+    pub fn reconstruct_tf_net_quantities(
+        orders: &[BingxOrderRecord],
+        tfs: &[Timeframe],
+        long_amt: f64,
+        short_amt: f64,
+    ) -> HashMap<String, (f64, f64)> {
+        let mut indexed: Vec<(usize, &BingxOrderRecord)> = orders.iter().enumerate().collect();
+        indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+            a.update_time
+                .cmp(&b.update_time)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+
+        let mut result = HashMap::new();
+        for &tf in tfs {
+            let tf_lower = tf.as_db_str().to_ascii_lowercase();
+            let prefix = format!("gbt-{}-", tf_lower);
+            let mut net_long = 0.0_f64;
+            let mut net_short = 0.0_f64;
+
+            for &(_, ord) in &indexed {
+                let is_filled = matches!(ord.status.as_str(), "FILLED" | "PARTIALLY_FILLED")
+                    && ord.executed_qty.is_finite()
+                    && ord.executed_qty > 0.0;
+                if !is_filled {
+                    continue;
+                }
+                if !ord.client_order_id.to_ascii_lowercase().starts_with(&prefix) {
+                    continue;
+                }
+                match (ord.position_side.as_str(), ord.side.as_str()) {
+                    ("LONG", "BUY") => net_long += ord.executed_qty,
+                    ("LONG", "SELL") => net_long = (net_long - ord.executed_qty).max(0.0),
+                    ("SHORT", "SELL") => net_short += ord.executed_qty,
+                    ("SHORT", "BUY") => net_short = (net_short - ord.executed_qty).max(0.0),
+                    _ => {}
+                }
+            }
+
+            let capped_long = if long_amt.is_finite() && long_amt >= 1e-8 && net_long >= 1e-8 {
+                net_long.min(long_amt)
+            } else {
+                0.0
+            };
+            let capped_short = if short_amt.is_finite() && short_amt >= 1e-8 && net_short >= 1e-8 {
+                net_short.min(short_amt)
+            } else {
+                0.0
+            };
+
+            result.insert(tf_lower, (capped_long, capped_short));
+        }
+        result
+    }
+
+    pub fn reconcile_from_orders(
+        &self,
+        account_id: i64,
+        orders: &[BingxOrderRecord],
+        tfs: &[Timeframe],
+        long_amt: f64,
+        short_amt: f64,
+    ) {
+        self.apply_reconstructed_tf_quantities(account_id, orders, tfs, long_amt, short_amt);
+    }
+
+    fn is_slow_tf_label(tf_lower: &str) -> bool {
+        matches!(tf_lower, "1d" | "4h")
+    }
+
+    fn tf_side_seen_in_filled_orders(orders: &[BingxOrderRecord], tf_lower: &str) -> (bool, bool) {
+        let prefix = format!("gbt-{}-", tf_lower);
+        let mut seen_long = false;
+        let mut seen_short = false;
+        for ord in orders {
+            let is_filled = matches!(ord.status.as_str(), "FILLED" | "PARTIALLY_FILLED")
+                && ord.executed_qty.is_finite()
+                && ord.executed_qty > 0.0;
+            if !is_filled
+                || !ord
+                    .client_order_id
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix)
+            {
+                continue;
+            }
+            match ord.position_side.as_str() {
+                "LONG" => seen_long = true,
+                "SHORT" => seen_short = true,
+                _ => {}
+            }
+        }
+        (seen_long, seen_short)
+    }
+
+    pub fn apply_reconstructed_tf_quantities(
+        &self,
+        account_id: i64,
+        orders: &[BingxOrderRecord],
+        tfs: &[Timeframe],
+        long_amt: f64,
+        short_amt: f64,
+    ) {
+        let reconstructed =
+            Self::reconstruct_tf_net_quantities(orders, tfs, long_amt, short_amt);
+        let ex_long_open = long_amt.is_finite() && long_amt >= 1e-8;
+        let ex_short_open = short_amt.is_finite() && short_amt >= 1e-8;
+        let sum_rec_long: f64 = reconstructed.values().map(|(l, _)| *l).sum();
+        let sum_rec_short: f64 = reconstructed.values().map(|(_, s)| *s).sum();
+        let mut rem_long = if ex_long_open {
+            (long_amt - sum_rec_long).max(0.0)
+        } else {
+            0.0
+        };
+        let mut rem_short = if ex_short_open {
+            (short_amt - sum_rec_short).max(0.0)
+        } else {
+            0.0
+        };
+
+        for &tf in tfs {
+            let tf_lower = tf.as_db_str().to_ascii_lowercase();
+            let (rec_long, rec_short) = reconstructed.get(&tf_lower).copied().unwrap_or((0.0, 0.0));
+            let key = Self::tf_leg_key_label(account_id, &tf_lower);
+            let (seen_long, seen_short) = Self::tf_side_seen_in_filled_orders(orders, &tf_lower);
+            let is_slow = Self::is_slow_tf_label(&tf_lower);
+
+            let prev_long = Self::get_tf_qty(&self.tf_long_qty, &key);
+            let qty_long = if is_slow && ex_long_open && !seen_long && prev_long >= 1e-8 {
+                let preserved = prev_long.min(rem_long);
+                rem_long = (rem_long - preserved).max(0.0);
+                preserved
+            } else {
+                rec_long
+            };
+
+            Self::set_tf_qty(&self.tf_long_qty, &key, qty_long);
+            if qty_long <= 0.0 {
+                self.tf_long_sl_tp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+
+            let prev_short = Self::get_tf_qty(&self.tf_short_qty, &key);
+            let qty_short = if is_slow && ex_short_open && !seen_short && prev_short >= 1e-8 {
+                let preserved = prev_short.min(rem_short);
+                rem_short = (rem_short - preserved).max(0.0);
+                preserved
+            } else {
+                rec_short
+            };
+
+            Self::set_tf_qty(&self.tf_short_qty, &key, qty_short);
+            if qty_short <= 0.0 {
+                self.tf_short_sl_tp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+        }
+    }
+
+    pub async fn reconcile_from_exchange(
+        &self,
+        accounts: &[BingxAccountConfig],
+        tfs: &[Timeframe],
+    ) -> Result<(), String> {
+        for acc in accounts {
+            let positions = self.client.fetch_positions(acc, Some(Self::SYMBOL)).await?;
+            let mut long_amt = 0.0;
+            let mut short_amt = 0.0;
+            for pos in positions {
+                if pos.position_side == "LONG" {
+                    long_amt += pos.position_amt;
+                } else if pos.position_side == "SHORT" {
+                    short_amt += pos.position_amt;
+                }
+            }
+            let orders = match self.client.fetch_recent_orders(acc, Self::SYMBOL, 200).await {
+                Ok(orders) => orders,
+                Err(e) => {
+                    eprintln!(
+                        "[RECONCILE ERR] {} fetch_recent_orders failed, aborting reconcile: {}",
+                        acc.name, e
+                    );
+                    return Err(e);
+                }
+            };
+            self.reconcile_from_orders(acc.id, &orders, tfs, long_amt, short_amt);
+        }
+        Ok(())
     }
 
     fn sanitize_price(price: Option<f64>) -> Option<f64> {
@@ -325,6 +541,24 @@ impl OrderExecutor {
             Self::clear_account_side(&self.tf_short_qty, &self.tf_short_sl_tp, acc.id);
         }
 
+        if !Self::is_single_tf_account(acc) && (long_amt > 0.0 || short_amt > 0.0) {
+            let orders = match self.client.fetch_recent_orders(acc, Self::SYMBOL, 200).await {
+                Ok(orders) => orders,
+                Err(e) => {
+                    eprintln!(
+                        "[EXEC ERR] {} [{}] fetch_recent_orders failed, aborting execution/reconcile: {}",
+                        acc.name, tf, e
+                    );
+                    return Err(e);
+                }
+            };
+            let mut tfs = vec![Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15];
+            if !tfs.contains(&tf) {
+                tfs.push(tf);
+            }
+            self.reconcile_from_orders(acc.id, &orders, &tfs, long_amt, short_amt);
+        }
+
         let info = self.client.get_balance(acc).await?;
         let cap_frac = acc.capital_pct.clamp(0.0, 100.0) / 100.0;
         let lev = acc.leverage.max(1) as f64;
@@ -348,7 +582,20 @@ impl OrderExecutor {
                         .client
                         .open_market_order(acc, Self::SYMBOL, "SELL", "LONG", qty, &cid, None, None)
                         .await?;
-                    Self::remove_tf_leg(&self.tf_long_qty, &self.tf_long_sl_tp, &key);
+                    match &res {
+                        OrderPlacementResult::Placed { .. } => {
+                            Self::remove_tf_leg(&self.tf_long_qty, &self.tf_long_sl_tp, &key);
+                        }
+                        OrderPlacementResult::DuplicateIgnored { .. } => {
+                            if self
+                                .reconcile_from_exchange(std::slice::from_ref(acc), &[tf])
+                                .await
+                                .is_err()
+                            {
+                                Self::remove_tf_leg(&self.tf_long_qty, &self.tf_long_sl_tp, &key);
+                            }
+                        }
+                    }
                     let _ = self
                         .client
                         .replace_sl_tp_orders(
@@ -358,7 +605,8 @@ impl OrderExecutor {
                             0.0,
                             None,
                             None,
-                            Some(tf.as_db_str()),
+                            tf.as_db_str(),
+                            candle_open_ms,
                         )
                         .await;
                     logs.push(Self::format_order_log(&acc.name, tf, "CLOSE LONG", qty, &res));
@@ -397,15 +645,44 @@ impl OrderExecutor {
                                     "LONG",
                                     qty,
                                     &cid,
-                                    new_sl,
-                                    new_tp,
+                                    None,
+                                    None,
                                 )
                                 .await?;
-                            if matches!(res, OrderPlacementResult::Placed { .. })
-                                || tracked_long < min_qty
-                            {
-                                Self::set_tf_qty(&self.tf_long_qty, &key, qty);
-                                Self::set_tf_sl_tp(&self.tf_long_sl_tp, &key, (new_sl, new_tp));
+                            match &res {
+                                OrderPlacementResult::Placed { .. } => {
+                                    Self::set_tf_qty(&self.tf_long_qty, &key, qty);
+                                    if new_sl.is_some() || new_tp.is_some() {
+                                        self.client
+                                            .replace_sl_tp_orders(
+                                                acc,
+                                                Self::SYMBOL,
+                                                "LONG",
+                                                qty,
+                                                new_sl,
+                                                new_tp,
+                                                tf.as_db_str(),
+                                                candle_open_ms,
+                                            )
+                                            .await?;
+                                    }
+                                    Self::set_tf_sl_tp(&self.tf_long_sl_tp, &key, (new_sl, new_tp));
+                                }
+                                OrderPlacementResult::DuplicateIgnored { .. } => {
+                                    if self
+                                        .reconcile_from_exchange(std::slice::from_ref(acc), &[tf])
+                                        .await
+                                        .is_err()
+                                        && tracked_long < min_qty
+                                    {
+                                        Self::set_tf_qty(&self.tf_long_qty, &key, qty);
+                                        Self::set_tf_sl_tp(
+                                            &self.tf_long_sl_tp,
+                                            &key,
+                                            (new_sl, new_tp),
+                                        );
+                                    }
+                                }
                             }
                             let used_margin = (qty * close_price) / lev;
                             avail_margin = (avail_margin - used_margin).max(0.0);
@@ -438,7 +715,8 @@ impl OrderExecutor {
                                     active_qty,
                                     new_sl,
                                     new_tp,
-                                    Some(tf.as_db_str()),
+                                    tf.as_db_str(),
+                                    candle_open_ms,
                                 )
                                 .await?;
                             Self::set_tf_sl_tp(&self.tf_long_sl_tp, &key, (new_sl, new_tp));
@@ -466,7 +744,20 @@ impl OrderExecutor {
                         .client
                         .open_market_order(acc, Self::SYMBOL, "BUY", "SHORT", qty, &cid, None, None)
                         .await?;
-                    Self::remove_tf_leg(&self.tf_short_qty, &self.tf_short_sl_tp, &key);
+                    match &res {
+                        OrderPlacementResult::Placed { .. } => {
+                            Self::remove_tf_leg(&self.tf_short_qty, &self.tf_short_sl_tp, &key);
+                        }
+                        OrderPlacementResult::DuplicateIgnored { .. } => {
+                            if self
+                                .reconcile_from_exchange(std::slice::from_ref(acc), &[tf])
+                                .await
+                                .is_err()
+                            {
+                                Self::remove_tf_leg(&self.tf_short_qty, &self.tf_short_sl_tp, &key);
+                            }
+                        }
+                    }
                     let _ = self
                         .client
                         .replace_sl_tp_orders(
@@ -476,7 +767,8 @@ impl OrderExecutor {
                             0.0,
                             None,
                             None,
-                            Some(tf.as_db_str()),
+                            tf.as_db_str(),
+                            candle_open_ms,
                         )
                         .await;
                     logs.push(Self::format_order_log(&acc.name, tf, "CLOSE SHORT", qty, &res));
@@ -515,15 +807,44 @@ impl OrderExecutor {
                                     "SHORT",
                                     qty,
                                     &cid,
-                                    new_sl,
-                                    new_tp,
+                                    None,
+                                    None,
                                 )
                                 .await?;
-                            if matches!(res, OrderPlacementResult::Placed { .. })
-                                || tracked_short < min_qty
-                            {
-                                Self::set_tf_qty(&self.tf_short_qty, &key, qty);
-                                Self::set_tf_sl_tp(&self.tf_short_sl_tp, &key, (new_sl, new_tp));
+                            match &res {
+                                OrderPlacementResult::Placed { .. } => {
+                                    Self::set_tf_qty(&self.tf_short_qty, &key, qty);
+                                    if new_sl.is_some() || new_tp.is_some() {
+                                        self.client
+                                            .replace_sl_tp_orders(
+                                                acc,
+                                                Self::SYMBOL,
+                                                "SHORT",
+                                                qty,
+                                                new_sl,
+                                                new_tp,
+                                                tf.as_db_str(),
+                                                candle_open_ms,
+                                            )
+                                            .await?;
+                                    }
+                                    Self::set_tf_sl_tp(&self.tf_short_sl_tp, &key, (new_sl, new_tp));
+                                }
+                                OrderPlacementResult::DuplicateIgnored { .. } => {
+                                    if self
+                                        .reconcile_from_exchange(std::slice::from_ref(acc), &[tf])
+                                        .await
+                                        .is_err()
+                                        && tracked_short < min_qty
+                                    {
+                                        Self::set_tf_qty(&self.tf_short_qty, &key, qty);
+                                        Self::set_tf_sl_tp(
+                                            &self.tf_short_sl_tp,
+                                            &key,
+                                            (new_sl, new_tp),
+                                        );
+                                    }
+                                }
                             }
                             logs.push(Self::format_order_log(
                                 &acc.name,
@@ -554,7 +875,8 @@ impl OrderExecutor {
                                     active_qty,
                                     new_sl,
                                     new_tp,
-                                    Some(tf.as_db_str()),
+                                    tf.as_db_str(),
+                                    candle_open_ms,
                                 )
                                 .await?;
                             Self::set_tf_sl_tp(&self.tf_short_sl_tp, &key, (new_sl, new_tp));
@@ -846,6 +1168,16 @@ mod tests {
         let open_ms = 1_700_000_000_000;
         let tf = Timeframe::H4;
         let close_edge = open_ms + tf.duration_millis();
+        assert!(!OrderExecutor::within_execution_window(
+            open_ms,
+            tf,
+            open_ms
+        ));
+        assert!(!OrderExecutor::within_execution_window(
+            open_ms,
+            tf,
+            close_edge - 1
+        ));
         assert!(OrderExecutor::within_execution_window(open_ms, tf, close_edge));
         assert!(OrderExecutor::within_execution_window(
             open_ms,
@@ -1298,5 +1630,142 @@ mod tests {
         assert!(logs_tp[0].contains("TP SHORT"));
         assert!(logs_tp[0].contains("46000.00"));
         assert_eq!(exec.paper_has_legs(tf), (false, false));
+    }
+
+    fn make_order_record(
+        order_id: &str,
+        cid: &str,
+        pos_side: &str,
+        side: &str,
+        status: &str,
+        executed_qty: f64,
+        update_time: i64,
+    ) -> BingxOrderRecord {
+        BingxOrderRecord {
+            order_id: order_id.to_string(),
+            client_order_id: cid.to_string(),
+            symbol: "BTC-USDT".to_string(),
+            position_side: pos_side.to_string(),
+            side: side.to_string(),
+            status: status.to_string(),
+            executed_qty,
+            avg_price: 95_000.0,
+            update_time,
+        }
+    }
+
+    #[test]
+    fn test_reconstruct_tf_net_quantities_and_has_tf_legs_open() {
+        let exec = OrderExecutor::new().unwrap();
+        let tfs = [Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15];
+        let orders = vec![
+            make_order_record("1", "GBT-1D-1000-CL-7", "LONG", "SELL", "FILLED", 0.20, 100),
+            make_order_record("2", "GBT-1D-2000-OL-7", "LONG", "BUY", "FILLED", 0.25, 200),
+            make_order_record("3", "GBT-4H-2100-OL-7", "LONG", "BUY", "FILLED", 0.12, 210),
+            make_order_record("4", "gbt-4h-2200-sl-l-7", "LONG", "SELL", "FILLED", 0.12, 220),
+            make_order_record("5", "GBT-1H-2300-OS-7", "SHORT", "SELL", "FILLED", 0.08, 230),
+            make_order_record("6", "gbt-15m-2400-ol-7", "LONG", "BUY", "CANCELED", 0.05, 240),
+            make_order_record("7", "gbt-15m-2500-os-7", "SHORT", "SELL", "PARTIALLY_FILLED", 0.04, 250),
+        ];
+
+        exec.apply_reconstructed_tf_quantities(7, &orders, &tfs, 0.25, 0.10);
+
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::D1), (0.25, 0.0));
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::H4), (0.0, 0.0));
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::H1), (0.0, 0.08));
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::M15), (0.0, 0.04));
+
+        assert_eq!(exec.has_tf_legs_open(7, "1D", true, true), (true, false));
+        assert_eq!(exec.has_tf_legs_open(7, "1d", false, true), (false, false));
+        assert_eq!(exec.has_tf_legs_open(7, "4H", true, true), (false, false));
+        assert_eq!(exec.has_tf_legs_open(7, "1H", true, true), (false, true));
+        assert_eq!(exec.has_tf_legs_open(7, "15M", true, true), (false, true));
+
+        exec.apply_reconstructed_tf_quantities(7, &orders, &tfs, 0.0, 0.05);
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::D1), (0.0, 0.0));
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::H1), (0.0, 0.05));
+        assert_eq!(exec.tracked_tf_legs(7, Timeframe::M15), (0.0, 0.04));
+    }
+
+    #[test]
+    fn test_reconcile_from_orders_all_tfs_no_cross_tf_collision() {
+        let exec = OrderExecutor::new().unwrap();
+        let tfs = [Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15];
+        let orders = vec![
+            make_order_record("10", "gbt-1d-1000-ol-9", "LONG", "BUY", "FILLED", 0.30, 100),
+            make_order_record("11", "gbt-1d-1100-os-9", "SHORT", "SELL", "FILLED", 0.10, 110),
+            make_order_record("12", "gbt-1d-1200-cs-9", "SHORT", "BUY", "FILLED", 0.10, 120),
+            make_order_record("13", "gbt-4h-1300-ol-9", "LONG", "BUY", "FILLED", 0.15, 130),
+            make_order_record("14", "gbt-4h-1400-os-9", "SHORT", "SELL", "FILLED", 0.09, 140),
+            make_order_record("15", "gbt-1h-1500-ol-9", "LONG", "BUY", "FILLED", 0.07, 150),
+            make_order_record("16", "gbt-1h-1600-cl-9", "LONG", "SELL", "FILLED", 0.07, 160),
+            make_order_record("17", "gbt-15m-1700-os-9", "SHORT", "SELL", "FILLED", 0.05, 170),
+            make_order_record("18", "gbt-15m-1800-ol-9", "LONG", "BUY", "FILLED", 0.03, 180),
+        ];
+
+        exec.reconcile_from_orders(9, &orders, &tfs, 0.48, 0.14);
+
+        assert_eq!(exec.tracked_tf_legs(9, Timeframe::D1), (0.30, 0.0));
+        assert_eq!(exec.tracked_tf_legs(9, Timeframe::H4), (0.15, 0.09));
+        assert_eq!(exec.tracked_tf_legs(9, Timeframe::H1), (0.0, 0.0));
+        assert_eq!(exec.tracked_tf_legs(9, Timeframe::M15), (0.03, 0.05));
+
+        assert_eq!(exec.has_tf_legs_open(9, "1D", true, true), (true, false));
+        assert_eq!(exec.has_tf_legs_open(9, "4H", true, true), (true, true));
+        assert_eq!(exec.has_tf_legs_open(9, "1H", true, true), (false, false));
+        assert_eq!(exec.has_tf_legs_open(9, "15M", true, true), (true, true));
+        assert_eq!(exec.has_tf_legs_open(9, "15M", false, true), (false, true));
+    }
+
+    #[test]
+    fn test_reconcile_preserves_slow_tf_outside_recent_200_orders() {
+        let exec = OrderExecutor::new().unwrap();
+        let tfs = [Timeframe::D1, Timeframe::H4, Timeframe::H1, Timeframe::M15];
+        let key_1d = OrderExecutor::tf_leg_key(11, Timeframe::D1);
+        let key_4h = OrderExecutor::tf_leg_key(11, Timeframe::H4);
+        let key_15m = OrderExecutor::tf_leg_key(11, Timeframe::M15);
+
+        OrderExecutor::set_tf_qty(&exec.tf_long_qty, &key_1d, 0.30);
+        OrderExecutor::set_tf_sl_tp(&exec.tf_long_sl_tp, &key_1d, (Some(90_000.0), Some(110_000.0)));
+        OrderExecutor::set_tf_qty(&exec.tf_short_qty, &key_4h, 0.12);
+        OrderExecutor::set_tf_sl_tp(&exec.tf_short_sl_tp, &key_4h, (Some(99_000.0), Some(88_000.0)));
+        OrderExecutor::set_tf_qty(&exec.tf_long_qty, &key_15m, 0.05);
+
+        let recent_orders = vec![make_order_record(
+            "201",
+            "gbt-15m-2000-ol-11",
+            "LONG",
+            "BUY",
+            "FILLED",
+            0.04,
+            2000,
+        )];
+
+        exec.reconcile_from_orders(11, &recent_orders, &tfs, 0.34, 0.12);
+
+        assert_eq!(exec.tracked_tf_legs(11, Timeframe::D1), (0.30, 0.0));
+        assert_eq!(exec.tracked_tf_legs(11, Timeframe::H4), (0.0, 0.12));
+        assert_eq!(exec.tracked_tf_legs(11, Timeframe::M15), (0.04, 0.0));
+        assert_eq!(
+            OrderExecutor::get_tf_sl_tp(&exec.tf_long_sl_tp, &key_1d),
+            Some((Some(90_000.0), Some(110_000.0)))
+        );
+        assert_eq!(
+            OrderExecutor::get_tf_sl_tp(&exec.tf_short_sl_tp, &key_4h),
+            Some((Some(99_000.0), Some(88_000.0)))
+        );
+
+        let closed_1d_orders = vec![make_order_record(
+            "202",
+            "gbt-1d-2100-cl-11",
+            "LONG",
+            "SELL",
+            "FILLED",
+            0.30,
+            2100,
+        )];
+        exec.reconcile_from_orders(11, &closed_1d_orders, &tfs, 0.05, 0.0);
+        assert_eq!(exec.tracked_tf_legs(11, Timeframe::D1), (0.0, 0.0));
+        assert_eq!(exec.tracked_tf_legs(11, Timeframe::H4), (0.0, 0.0));
     }
 }

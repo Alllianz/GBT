@@ -12,6 +12,7 @@ pub mod complete_backtest_runner;
 pub mod complete_timeframe_selector;
 pub mod evolve;
 pub mod gbt_evolve_runner;
+pub mod evolve_live_runner;
 
 pub use menu_printer::MenuPrinter;
 pub use input_reader::InputReader;
@@ -25,3 +26,4 @@ pub use gbt_benchmark_runner::GbtBenchmarkRunner;
 pub use complete_backtest_runner::CompleteBacktestRunner;
 pub use complete_timeframe_selector::CompleteTimeframeSelector;
 pub use gbt_evolve_runner::GbtEvolveRunner;
+pub use evolve_live_runner::EvolveLiveRunner;

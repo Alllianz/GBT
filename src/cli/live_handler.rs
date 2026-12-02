@@ -1,6 +1,8 @@
 use rusqlite::Connection;
+use crate::live::live_runner::LiveNetworkFilter;
 use crate::live::{BingxAccountConfig, BingxClient, LiveConfigDb, LiveRunner, ManualTrader};
 use crate::types::Timeframe;
+use super::evolve_live_runner::EvolveLiveRunner;
 use super::gbt_benchmark_runner::GbtBenchmarkRunner;
 use super::input_reader::InputReader;
 
@@ -26,8 +28,10 @@ impl LiveHandler {
                         eprintln!("\n❌ Error en Trading Manual: {}\n", e);
                     }
                 }
+                "10" => Self::train_evolved_all(),
+                "11" => Self::run_live_evolved(),
                 "0" => break,
-                _ => println!("Opción no válida. Selecciona una opción entre 0 y 9."),
+                _ => println!("Opción no válida. Selecciona una opción entre 0 y 11."),
             }
         }
     }
@@ -46,9 +50,42 @@ impl LiveHandler {
         println!("  [7] Configurar API Keys BingX (Mainnet/VST)");
         println!("  [8] Ver Balances & Posiciones BingX");
         println!("  [9] Trading Manual Interactivo (VST/Mainnet)");
+        println!("  [10] Entrenar Multi-TF Evolved (1D+4H+1H+15M)");
+        println!("  [11] Live Multi-TF Evolved (1D+4H+1H+15M)");
         println!("  [0] Volver");
         println!("---------------------------------------------------------------");
-        print!("Opción [0-9]: ");
+        print!("Opción [0-11]: ");
+    }
+
+    fn train_evolved_all() {
+        if let Err(e) = EvolveLiveRunner::train_all_evolved() {
+            eprintln!("\n❌ Error en train-evolved: {}\n", e);
+        }
+    }
+
+    fn run_live_evolved() {
+        let net_input = InputReader::read_with_default(
+            "Filtro de red (ALL, VST, MAINNET, PAPER)",
+            "ALL".to_string(),
+        );
+        let filter = match net_input.trim().to_uppercase().as_str() {
+            "ALL" => LiveNetworkFilter::All,
+            "VST" => LiveNetworkFilter::VstOnly,
+            "MAINNET" => LiveNetworkFilter::MainnetOnly,
+            "PAPER" => LiveNetworkFilter::Paper,
+            other => {
+                println!("Filtro de red no válido: {}. Usa ALL, VST, MAINNET o PAPER.", other);
+                return;
+            }
+        };
+        let server_id = InputReader::read_with_default("Server ID (>= 1)", 1_u32);
+        if server_id == 0 {
+            println!("Server ID debe ser >= 1.");
+            return;
+        }
+        if let Err(e) = EvolveLiveRunner::run_live(filter, server_id) {
+            eprintln!("\n❌ Error en live-evolved: {}\n", e);
+        }
     }
 
     fn run_live(tfs: &[Timeframe]) {

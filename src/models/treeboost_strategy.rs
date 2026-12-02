@@ -16,6 +16,8 @@ use super::treeboost_signal_decision::{
 pub struct TreeBoostStrategy {
     name: String,
     model: TreeBoostModel,
+    secondary_model: Option<TreeBoostModel>,
+    primary_weight: f64,
     cached_predictions: Option<Vec<f64>>,
     decision: TreeBoostSignalDecision,
     timeframe: Option<Timeframe>,
@@ -39,6 +41,8 @@ impl TreeBoostStrategy {
         Self {
             name: "TreeBoost_GBDT_Strategy".to_string(),
             model,
+            secondary_model: None,
+            primary_weight: 1.0,
             cached_predictions: None,
             decision: TreeBoostSignalDecision::new(),
             timeframe,
@@ -54,6 +58,25 @@ impl TreeBoostStrategy {
             macro_ema_value: None,
             macro_ema_last_idx: None,
         }
+    }
+
+    pub fn with_secondary_model(mut self, secondary: TreeBoostModel, primary_weight: f64) -> Self {
+        self.secondary_model = Some(secondary);
+        self.primary_weight = if primary_weight.is_finite() {
+            primary_weight.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.clear_cache();
+        self
+    }
+
+    pub fn secondary_model(&self) -> Option<&TreeBoostModel> {
+        self.secondary_model.as_ref()
+    }
+
+    pub fn primary_weight(&self) -> f64 {
+        self.primary_weight
     }
 
     pub fn with_timeframe(mut self, timeframe: Option<Timeframe>) -> Self {
@@ -99,7 +122,25 @@ impl TreeBoostStrategy {
     }
 
     pub fn precompute_predictions(&mut self, history: &[Kline]) -> Result<(), String> {
-        let preds = self.model.predict_batch(history)?;
+        let preds = if let Some(ref sec) = self.secondary_model {
+            let p_preds = self.model.predict_batch(history)?;
+            let s_preds = sec.predict_batch(history)?;
+            if p_preds.len() != s_preds.len() {
+                return Err(format!(
+                    "Longitudes incompatibles en ensemble: {} vs {}",
+                    p_preds.len(),
+                    s_preds.len()
+                ));
+            }
+            let w = self.primary_weight;
+            p_preds
+                .into_iter()
+                .zip(s_preds)
+                .map(|(a, b)| w * a + (1.0 - w) * b)
+                .collect()
+        } else {
+            self.model.predict_batch(history)?
+        };
         self.set_cached_predictions(preds);
         Ok(())
     }
@@ -306,20 +347,41 @@ impl TreeBoostStrategy {
         }
     }
 
+    fn extract_features_for_tf(
+        tf: Option<Timeframe>,
+        history: &[Kline],
+        current_idx: usize,
+    ) -> Option<Vec<f64>> {
+        match tf {
+            Some(Timeframe::D1) => D1FeatureMatrix::extract_single_vector(history, current_idx),
+            Some(Timeframe::H4) => H4FeatureMatrix::extract_single_vector(history, current_idx),
+            Some(Timeframe::H1) => H1FeatureMatrix::extract_single_vector(history, current_idx),
+            Some(Timeframe::M15) => M15FeatureMatrix::extract_single_vector(history, current_idx),
+            _ => FeatureMatrix::extract_single_vector(history, current_idx),
+        }
+    }
+
     fn predict_at(&self, history: &[Kline], current_idx: usize) -> Option<f64> {
         if let Some(ref preds) = self.cached_predictions {
             if current_idx < preds.len() {
                 return Some(preds[current_idx]);
             }
         }
-        let feats = match self.timeframe {
-            Some(Timeframe::D1) => D1FeatureMatrix::extract_single_vector(history, current_idx),
-            Some(Timeframe::H4) => H4FeatureMatrix::extract_single_vector(history, current_idx),
-            Some(Timeframe::H1) => H1FeatureMatrix::extract_single_vector(history, current_idx),
-            Some(Timeframe::M15) => M15FeatureMatrix::extract_single_vector(history, current_idx),
-            _ => FeatureMatrix::extract_single_vector(history, current_idx),
-        };
-        feats.map(|f| self.model.predict_single(&f).unwrap_or(0.0))
+        let p_feats = Self::extract_features_for_tf(self.timeframe, history, current_idx)?;
+        let p_pred = self.model.predict_single(&p_feats).unwrap_or(0.0);
+        if let Some(ref sec) = self.secondary_model {
+            let s_tf = sec.timeframe().or(self.timeframe);
+            let s_pred = if s_tf == self.timeframe {
+                sec.predict_single(&p_feats).unwrap_or(0.0)
+            } else {
+                let s_feats = Self::extract_features_for_tf(s_tf, history, current_idx)?;
+                sec.predict_single(&s_feats).unwrap_or(0.0)
+            };
+            let w = self.primary_weight;
+            Some(w * p_pred + (1.0 - w) * s_pred)
+        } else {
+            Some(p_pred)
+        }
     }
 
     fn primary_size_multiplier(&self, close: f64, atr: Option<f64>) -> f64 {
@@ -542,7 +604,10 @@ impl Strategy for TreeBoostStrategy {
         let ker_window = self.hedge_config.ker_window.unwrap_or(20);
         let atr_window = self.hedge_config.atr_window.unwrap_or(14);
 
-        let sig = if !self.model.is_trained() || current_idx < warmup_bars {
+        let sig = if !self.model.is_trained()
+            || self.secondary_model.as_ref().is_some_and(|s| !s.is_trained())
+            || current_idx < warmup_bars
+        {
             self.decision.reset();
             Signal::flat(ts)
         } else if cooldown_blocked {

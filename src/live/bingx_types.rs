@@ -45,6 +45,19 @@ pub struct BingxOpenOrder {
     pub client_order_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BingxOrderRecord {
+    pub order_id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub position_side: String,
+    pub side: String,
+    pub status: String,
+    pub executed_qty: f64,
+    pub avg_price: f64,
+    pub update_time: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderPlacementResult {
     Placed {
